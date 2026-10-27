@@ -8,13 +8,20 @@ from typing import Dict, Any
 
 logger = logging.getLogger(__name__)
 
-# secscanner/config.py
-# ... (keep imports and deep_merge exactly as they are) ...
-
 DEFAULT_CONFIG = """
 scanner:
   target_languages: ["java", "javascript", "vue", "esql", "docker"]
   exclude_dirs: ["node_modules", "target", "build", "dist", "coverage", "vendor", "venv", ".git", "__pycache__", ".scanner_cache"]
+
+# ═══════════════════════════════════════════════════════════
+# EXCLUDE — kuch files/rules scan se bahar rakhein
+# (saare scanners respect karenge: semgrep, trivy, gitleaks, hadolint, AI)
+# ═══════════════════════════════════════════════════════════
+exclude:
+  enabled: false
+  paths: []
+  extensions: []
+  rules: []
 
 llm:
   provider: ollama
@@ -26,10 +33,27 @@ llm:
   timeout: 180
   max_workers: 4
 
+ai_mode:
+  vulnerability_finder: false
+  finding_reviewer: false
+
 ai_code_review:
   enabled: true
   max_file_lines: 150
   max_total_lines: 600
+
+# ═══════════════════════════════════════════════════════════
+# TRIVY — 3 modes: misconfig, sca, sbom
+# ═══════════════════════════════════════════════════════════
+trivy:
+  modes:
+    misconfig: true
+    sca: false
+    sbom: false
+  severity: ["CRITICAL", "HIGH", "MEDIUM"]
+  sbom_format: "spdx-json"
+  sbom_output_dir: "./reports/sbom"
+  timeout: 600
 
 database:
   path: .scanner_data/scanner.db
@@ -44,11 +68,9 @@ tools:
   hadolint: true
   trivy: true
 """
-# ... (keep the rest of load_config exactly as it is) ...
 
 
 def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
-    """Recursively merge override onto base."""
     out = dict(base)
     for k, v in (override or {}).items():
         if isinstance(v, dict) and isinstance(out.get(k), dict):
@@ -59,7 +81,6 @@ def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]
 
 
 def load_config(path: str = "config.yaml") -> Dict[str, Any]:
-    """Load config, merging user config over defaults."""
     defaults = yaml.safe_load(DEFAULT_CONFIG) or {}
     user_cfg: Dict[str, Any] = {}
 
@@ -76,7 +97,6 @@ def load_config(path: str = "config.yaml") -> Dict[str, Any]:
 
     merged = deep_merge(defaults, user_cfg)
 
-    # LLM model list normalization
     user_llm = user_cfg.get("llm") or {}
     models: Any = user_llm.get("models")
     if isinstance(models, str):
@@ -89,4 +109,12 @@ def load_config(path: str = "config.yaml") -> Dict[str, Any]:
 
     merged["llm"]["models"] = models
     merged["llm"]["model"] = models[0]
+
+    # Apply excludes globally
+    try:
+        from utils import load_excludes
+        load_excludes(merged)
+    except Exception as e:
+        logger.debug(f"exclude load skipped: {e}")
+
     return merged

@@ -1,12 +1,317 @@
+# secscanner/report_generator.py
+"""Interactive security report (HTML) + dashboard-ready JSON.
+
+Outputs (one folder per scan):
+    index.html            interactive report: click a finding -> code, description, impact, solution,
+                          AI analysis, CVSS and CWE/OWASP links. Filters, verdicts, hide, manual add,
+                          PDF / CSV / Dashboard-JSON export. Works offline (no CDN).
+    dashboard_upload.json clean per-finding JSON to upload to the AppSec Dashboard portal.
+    findings.json         raw scan data (unchanged format, used by other commands).
+    findings.csv          spreadsheet export.
+
+Text for Description / Impact / Solution comes from, in this order:
+    1. the AI fields on the finding (ai_description, ai_impact, ai_remediation ...)
+    2. the built-in knowledge base in vuln_knowledge.py (matched by CWE)
+    3. generic guidance
+Every section in the report shows which of these it came from.
+"""
+
+import html as html_lib
 import json
 import logging
-from pathlib import Path
+import re
 from datetime import datetime
-from typing import Dict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
-from utils import mask_secrets
+try:
+    from utils import mask_secrets as _mask_secrets
+except Exception:  # pragma: no cover - utils is always present in the scanner
+    _mask_secrets = None
+
+try:
+    import vuln_knowledge as kb
+except ImportError:  # pragma: no cover
+    from . import vuln_knowledge as kb  # type: ignore
 
 logger = logging.getLogger(__name__)
+
+SEV_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+KNOWN_VERDICTS = ("TRUE_POSITIVE", "FALSE_POSITIVE", "NEEDS_REVIEW", "NOT_REVIEWED")
+MAX_EVIDENCE_CHARS = 15000
+_NUMBERED_LINE = re.compile(r"^(?P<mark>>>>)?\s*(?P<n>\d+) \| ?(?P<code>.*)$")
+
+
+# --------------------------------------------------------------------------- small helpers
+_FALLBACK_SECRET_PATTERNS = [
+    (re.compile(r"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)\s*[=:]\s*[\"'])([^\"']{4,})([\"'])"),
+     lambda m: m.group(1) + m.group(2)[:2] + "*" * 6 + m.group(3)),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), lambda m: m.group(0)[:4] + "*" * 12),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+     lambda m: "-----BEGIN PRIVATE KEY----- [REDACTED] -----END PRIVATE KEY-----"),
+]
+
+
+def _mask(text: Any) -> str:
+    """Mask secrets with the scanner's own mask_secrets(); small built-in fallback otherwise."""
+    s = "" if text is None else str(text)
+    if not s:
+        return s
+    if _mask_secrets is not None:
+        try:
+            return _mask_secrets(s)
+        except Exception:
+            pass
+    for rx, repl in _FALLBACK_SECRET_PATTERNS:
+        s = rx.sub(repl, s)
+    return s
+
+
+def _first(f: Dict, *keys: str) -> str:
+    for k in keys:
+        v = f.get(k)
+        if v is not None and str(v).strip() and str(v).strip().upper() not in ("N/A", "NONE", "UNKNOWN"):
+            return str(v).strip()
+    return ""
+
+
+def _display_path(path: Any, project_path: Any) -> str:
+    p = str(path or "").replace("\\", "/")
+    base = str(project_path or "").replace("\\", "/").rstrip("/")
+    if base and p.lower().startswith(base.lower() + "/"):
+        return p[len(base) + 1:]
+    return p
+
+
+def _humanize_rule(rule_id: str) -> str:
+    last = str(rule_id or "").split(".")[-1]
+    if re.fullmatch(r"[A-Za-z]{1,4}\d{2,6}", last):      # hadolint DL3002, SC2086 ... not descriptive
+        return ""
+    last = re.sub(r"^(java|js|vue|ts|csharp|cs|py|docker|esql)[-_]", "", last, flags=re.I)
+    return last.replace("-", " ").replace("_", " ").strip().title()
+
+
+def _parse_confidence(value: Any) -> Tuple[Optional[float], str]:
+    """AI confidence -> (percent or None, text label). Accepts 0.85, '85%', 'HIGH', 'N/A'."""
+    s = "" if value is None else str(value).strip()
+    if not s or s.upper() in ("N/A", "NA", "NONE", "UNKNOWN"):
+        return None, ""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(%?)", s)
+    if m:
+        x = float(m.group(1))
+        pct = x if (m.group(2) or x > 1.0) else x * 100.0
+        return max(0.0, min(100.0, pct)), ""
+    label = s.upper()
+    approx = {"HIGH": 90.0, "MEDIUM": 60.0, "LOW": 30.0}
+    return approx.get(label), label
+
+
+def parse_snippet(evidence: str, finding_line: int = 0) -> Dict[str, Any]:
+    """Turn the scanner's numbered evidence into structured lines.
+
+    Input looks like:  '      29 |         code'  and  '>>>   34 |         flagged code'
+    Returns {lines:[{n,t,hit}], plain, start, hit, numbered}.  Common indentation is removed.
+    """
+    raw = (evidence or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while raw and not raw[-1].strip():
+        raw.pop()
+    matches = [_NUMBERED_LINE.match(l) for l in raw]
+    numbered = sum(1 for m in matches if m)
+    lines: List[Dict[str, Any]] = []
+    if raw and numbered and numbered >= len(raw) / 2.0:
+        for m, l in zip(matches, raw):
+            if m:
+                n = int(m.group("n"))
+                lines.append({"n": n, "t": m.group("code"), "hit": bool(m.group("mark")) or (bool(finding_line) and n == finding_line)})
+            else:
+                lines.append({"n": None, "t": l, "hit": False})
+        if not any(l["hit"] for l in lines) and finding_line:
+            for l in lines:
+                if l["n"] == finding_line:
+                    l["hit"] = True
+    else:
+        lines = [{"n": None, "t": l, "hit": False} for l in raw]
+
+    # remove common indentation (only when all indents use the same character)
+    indents = [re.match(r"[ \t]*", l["t"]).group(0) for l in lines if l["t"].strip()]
+    if indents and all(set(i) <= {" "} for i in indents) or indents and all(set(i) <= {"\t"} for i in indents):
+        cut = min(len(i) for i in indents)
+        if cut:
+            for l in lines:
+                l["t"] = l["t"][cut:] if l["t"].strip() else ""
+    hit = next((l["n"] for l in lines if l["hit"]), 0) or 0
+    start = next((l["n"] for l in lines if l["n"] is not None), 0) or 0
+    return {"lines": lines, "plain": "\n".join(l["t"] for l in lines), "start": start, "hit": hit,
+            "numbered": any(l["n"] is not None for l in lines)}
+
+
+def _cvss_for(f: Dict, entry: Dict) -> Optional[Dict[str, Any]]:
+    """Reported CVSS (from scanner/AI) wins; otherwise the typical vector of the CWE, marked 'estimated'."""
+    vector = _first(f, "cvss_vector", "ai_cvss_vector")
+    score: Optional[float] = None
+    for k in ("cvss_score", "ai_cvss_score", "cvss"):
+        v = f.get(k)
+        try:
+            if v is not None and str(v).strip() not in ("", "N/A"):
+                score = float(v)
+                break
+        except (TypeError, ValueError):
+            continue
+    source = "reported"
+    if vector and score is None:
+        score = kb.cvss31_score(vector)
+    if score is None and entry.get("vector"):
+        vector, score, source = entry["vector"], kb.cvss31_score(entry["vector"]), "estimated"
+    if score is None:
+        return None
+    return {"score": round(float(score), 1), "severity": kb.cvss_severity(score), "vector": vector or "",
+            "source": source,
+            "url": kb.cvss_calculator_url(vector) if vector else "https://www.first.org/cvss/calculator/3.1"}
+
+
+def _prepare_finding(f: Dict, project_path: str) -> Dict[str, Any]:
+    sev = str(f.get("severity") or "MEDIUM").upper()
+    if sev not in SEV_ORDER:
+        sev = "MEDIUM"
+    rule_id = str(f.get("rule_id") or "")
+    found = _mask(_first(f, "description", "message") or str(f.get("title") or ""))
+    title = _mask(str(f.get("title") or ""))
+    entry = kb.lookup(f.get("cwe"), rule_id, found or title)
+    cves = sorted(set(m.upper() for m in kb.CVE_RE.findall("%s %s %s" % (rule_id, found, title))))
+    is_dependency = bool(cves) and (str(f.get("tool") or "").lower() in ("trivy", "grype", "osv-scanner", "dependency-check")
+                                    or rule_id.upper().startswith("CVE-"))
+    if is_dependency:
+        # a known-vulnerable library: describe it as such instead of by its underlying weakness class
+        dep = dict(kb.CWE_KB["1104"])
+        dep.update({"cwe": entry.get("cwe", ""), "guessed": entry.get("guessed", False),
+                    "name": "Vulnerable Dependency (%s)" % cves[0],
+                    "solution": "Upgrade the affected package to the fixed version listed for %s (see the NVD link below and "
+                                "the scanner message), rebuild, and re-scan. If no fix exists, apply the vendor mitigation or "
+                                "replace the library. Add dependency scanning to CI." % cves[0]})
+        entry = dep
+
+    # ---- vulnerability name
+    name = _first(f, "vulnerability_name")
+    if not name and entry.get("name"):
+        name = entry["name"]
+    if not name and entry.get("cwe"):
+        name = kb.cwe_title_from_text(f.get("cwe"), entry["cwe"]) or ""
+    if not name:
+        name = _humanize_rule(rule_id) or (title[:90] + ("..." if len(title) > 90 else "")) or "Security Finding"
+
+    # ---- description / impact / solution (AI > knowledge base > generic)
+    ai_desc, ai_impact = _mask(_first(f, "ai_description")), _mask(_first(f, "ai_impact"))
+    ai_fix = _mask(_first(f, "ai_remediation", "ai_solution", "ai_fix", "remediation", "solution"))
+    about, about_src = (ai_desc, "ai") if ai_desc else ((entry.get("description", ""), "kb") if entry.get("description") else (found, "scanner"))
+    impact, impact_src = (ai_impact, "ai") if ai_impact else ((entry.get("impact", ""), "kb") if entry.get("impact") else (
+        "Not assessed: no impact information is available for this rule yet.", "generic"))
+    fix, fix_src = (ai_fix, "ai") if ai_fix else ((entry.get("solution", ""), "kb") if entry.get("solution") else (
+        "Review the flagged code and apply the recommendation in the scanner message above.", "generic"))
+    if about == found and about_src == "scanner":
+        found = ""                                   # avoid showing the same text twice
+
+    # ---- CWE / OWASP / CVSS / references
+    cwe_items = []
+    for num in kb.cwe_numbers(f.get("cwe")) or ([entry["cwe"]] if entry.get("cwe") else []):
+        title_txt = kb.CWE_KB.get(num, {}).get("name") or kb.cwe_title_from_text(f.get("cwe"), num) or ""
+        cwe_items.append({"num": num, "label": "CWE-%s%s" % (num, (": " + title_txt) if title_txt else ""), "url": kb.cwe_url(num),
+                          "inferred": not kb.cwe_numbers(f.get("cwe"))})
+    owasp = kb.owasp_info(f.get("owasp"))
+    owasp_out = None
+    if owasp:
+        owasp_out = {"id": owasp["id"], "label": owasp["label"], "url": owasp["url"], "inferred": False}
+    elif entry.get("owasp"):
+        o = kb.owasp_info(entry["owasp"])
+        if o:
+            owasp_out = {"id": o["id"], "label": o["label"], "url": o["url"], "inferred": True}
+    cvss = _cvss_for(f, entry)
+    refs: List[Dict[str, str]] = [{"kind": "cwe", "label": c["label"], "url": c["url"]} for c in cwe_items]
+    if owasp_out:
+        refs.append({"kind": "owasp", "label": owasp_out["label"], "url": owasp_out["url"]})
+    for cve in cves:
+        refs.append({"kind": "cve", "label": cve, "url": kb.nvd_url(cve)})
+    if cvss and cvss["vector"]:
+        refs.append({"kind": "cvss", "label": "CVSS calculator", "url": cvss["url"]})
+
+    # ---- code snippet
+    line = 0
+    try:
+        line = int(f.get("line") or 0)
+    except (TypeError, ValueError):
+        pass
+    snippet = parse_snippet(_mask(str(f.get("evidence") or "")[:MAX_EVIDENCE_CHARS]), line)
+
+    # ---- AI analysis
+    raw_verdict = str(f.get("ai_verdict") or "NOT_REVIEWED").upper()
+    verdict = raw_verdict if raw_verdict in KNOWN_VERDICTS else "NEEDS_REVIEW"
+    reason = _mask(str(f.get("ai_reason") or "")).strip()
+    skipped = verdict == "NOT_REVIEWED" or reason.lower().startswith("ai skipped")
+    pct, conf_label = _parse_confidence(f.get("ai_confidence"))
+    score = f.get("ai_confidence_score")          # numeric 0-1 from the validator: more precise than HIGH/MEDIUM/LOW
+    try:
+        if score not in (None, "", "N/A"):
+            pct, conf_label = max(0.0, min(100.0, float(score) * 100.0)), ""
+    except (TypeError, ValueError):
+        pass
+    ai_model = _first(f, "ai_model", "llm_model")
+    if ai_model.lower() in ("whitelist", "n/a"):
+        ai_model = ""
+    dup_count = f.get("duplicate_count") or 1
+    locations = []
+    for l in (f.get("duplicate_locations") or []):
+        if isinstance(l, dict):
+            locations.append({"path": _display_path(l.get("path", ""), project_path), "line": l.get("line", 0)})
+
+    return {
+        "id": str(f.get("finding_id") or ""), "stable_id": str(f.get("stable_id") or f.get("finding_id") or ""),
+        "sev": sev, "name": name, "file": _display_path(f.get("relative_path") or f.get("absolute_path"), project_path),
+        "line": line, "column": int(f.get("column") or 0) if str(f.get("column") or "0").isdigit() else 0,
+        "lang": str(f.get("language") or ""), "tool": str(f.get("tool") or ""), "rule_id": rule_id,
+        "scanner_conf": str(f.get("confidence") or ""),
+        "cwe": cwe_items, "owasp": owasp_out, "cvss": cvss,
+        "found": found, "about": about, "about_src": about_src, "impact": impact, "impact_src": impact_src,
+        "fix": fix, "fix_src": fix_src, "snippet": snippet,
+        "ai": {"verdict": verdict, "conf_pct": pct, "conf_label": conf_label, "reason": reason,
+               "model": ai_model, "skipped": skipped,
+               "evidence": _mask(_first(f, "ai_evidence"))[:1500], "status": str(f.get("ai_review_status") or ""),
+               "skip_reason": reason or "The AI did not review this finding."},
+        "verdict": verdict,
+        "dups": {"count": int(dup_count) if str(dup_count).isdigit() else 1, "locations": locations},
+        "refs": refs, "first_seen": str(f.get("first_seen") or ""), "scan_status": str(f.get("status") or ""),
+    }
+
+
+def _portal_record(p: Dict[str, Any]) -> Dict[str, Any]:
+    """One finding in the format the AppSec Dashboard imports. Mirrors portalRecord() in the HTML."""
+    desc = [x for x in (p["found"], p["about"]) if x]
+    if len(desc) == 2 and desc[0] == desc[1]:
+        desc = [desc[0]]
+    snip = p["snippet"]
+    hit = next((l for l in snip["lines"] if l.get("hit")), None)
+    ai = p["ai"]
+    if ai["conf_pct"] is not None:
+        ai_conf: Any = int(ai["conf_pct"] + 0.5) / 100.0
+    else:
+        ai_conf = ai["conf_label"] or None
+    cvss = p["cvss"]
+    return {
+        "finding_id": p["id"], "stable_id": p["stable_id"], "vulnerability_name": p["name"], "title": p["name"],
+        "severity": p["sev"], "file": p["file"], "line": p["line"], "column": p["column"], "language": p["lang"],
+        "engine": p["tool"], "rule_id": p["rule_id"],
+        "cwe": "; ".join(c["label"] for c in p["cwe"]) or "Unknown",
+        "owasp": p["owasp"]["label"] if p["owasp"] else "Unknown",
+        "cvss_score": cvss["score"] if cvss else None, "cvss_severity": cvss["severity"] if cvss else None,
+        "cvss_vector": cvss["vector"] if cvss else None, "cvss_source": cvss["source"] if cvss else None,
+        "scanner_confidence": p["scanner_conf"], "description": "\n\n".join(desc), "impact": p["impact"],
+        "remediation": p["fix"], "code_snippet": snip["plain"], "issue_line": p["line"],
+        "issue_code": hit["t"] if hit else "", "snippet_start_line": snip["start"] or None,
+        "ai_verdict": ai["verdict"], "ai_confidence": ai_conf, "ai_reason": "" if ai["skipped"] else ai["reason"],
+        "ai_model": ai["model"], "triage_verdict": p["verdict"],
+        "scanner_found": p["found"], "about": p["about"], "ai_evidence": "" if ai["skipped"] else ai["evidence"],
+        "ai_review_status": ai["status"], "scanner_confidence_label": p["scanner_conf"],
+        "references": [r["url"] for r in p["refs"]], "duplicates": p["dups"]["locations"],
+        "first_seen": p["first_seen"] or None,
+    }
 
 
 class ReportGenerator:
@@ -17,229 +322,925 @@ class ReportGenerator:
         base_path = Path(output_dir) / f"{prefix}_{now}"
         base_path.mkdir(exist_ok=True)
 
-        # JSON
+        meta, prepared = ReportGenerator._prepare(scan_data)
+
+        # raw scan data (unchanged: other commands read this file)
         with open(base_path / "findings.json", 'w', encoding='utf-8') as f:
             json.dump(scan_data, f, indent=2, default=str)
 
-        # CSV
-        with open(base_path / "findings.csv", 'w', encoding='utf-8') as f:
-            f.write("Finding ID,Severity,Verdict,Confidence,File,Line,Rule,Message\n")
-            for fn in scan_data.get("findings", []):
-                msg = mask_secrets(fn.get("description", "") or "").replace('"', '""').replace('\n', ' ')
-                f.write(
-                    f'"{fn.get("finding_id","")}","{fn.get("severity","")}",'
-                    f'"{fn.get("ai_verdict", "N/A")}","{fn.get("ai_confidence", "N/A")}",'
-                    f'"{fn.get("relative_path","")}",{fn.get("line",0)},"{fn.get("rule_id","")}",'
-                    f'"{msg}"\n'
-                )
+        # clean JSON for the AppSec Dashboard portal
+        portal = ReportGenerator._build_portal(meta, prepared)
+        with open(base_path / "dashboard_upload.json", 'w', encoding='utf-8') as f:
+            json.dump(portal, f, indent=2, ensure_ascii=False, default=str)
 
-        # HTML
-        html_content = ReportGenerator._build_html(scan_data)
+        with open(base_path / "findings.csv", 'w', encoding='utf-8', newline="") as f:
+            f.write("Finding ID,Severity,Verdict,Confidence,File,Line,Rule,Message,Vulnerability,CWE,CVSS\n")
+            for p in prepared:
+                msg = (p["found"] or p["about"]).replace('"', '""').replace('\n', ' ')
+                cells = [p["id"], p["sev"], p["verdict"], p["ai"]["conf_label"] or (
+                    "%d%%" % int(p["ai"]["conf_pct"] + 0.5) if p["ai"]["conf_pct"] is not None else "N/A"),
+                    p["file"], p["line"], p["rule_id"], msg, p["name"],
+                    "; ".join(c["label"] for c in p["cwe"]), p["cvss"]["score"] if p["cvss"] else ""]
+                out = []
+                for c in cells:
+                    s = str(c).replace('"', '""')
+                    if s[:1] in ("=", "+", "-", "@"):
+                        s = "'" + s
+                    out.append('"%s"' % s)
+                f.write(",".join(out) + "\n")
+
         with open(base_path / "index.html", 'w', encoding='utf-8') as f:
-            f.write(html_content)
+            f.write(ReportGenerator._render_html(meta, prepared))
 
         logger.info(f"Reports generated: {base_path}")
+        logger.info(f"  HTML report            : {base_path / 'index.html'}")
+        logger.info(f"  Upload to dashboard    : {base_path / 'dashboard_upload.json'}")
         return str(base_path)
 
     @staticmethod
     def _esc(s):
-        import html as html_lib
         return html_lib.escape(str(s or ""), quote=True)
+
+    # ------------------------------------------------------------------ data preparation
+    @staticmethod
+    def _prepare(scan_data: Dict) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        scan_info = scan_data.get("scan_info", {}) or {}
+        smart = scan_data.get("smart_review", {}) or {}
+        ai_mode = scan_data.get("ai_mode", {}) or {}
+        project_path = str(scan_info.get("project_path") or "")
+
+        include_sev = {str(s).upper() for s in smart.get("report_include_severities", ["CRITICAL", "HIGH", "MEDIUM"])}
+        findings = [f for f in (scan_data.get("findings", []) or []) if str(f.get("severity", "")).upper() in include_sev]
+        model = str(scan_info.get("model_name") or "")
+        prepared = []
+        for f in findings:
+            p = _prepare_finding(f, project_path)
+            if not p["ai"]["model"] and not p["ai"]["skipped"]:
+                p["ai"]["model"] = model.split(",")[0].strip()
+            prepared.append(p)
+        prepared.sort(key=lambda p: (SEV_ORDER.index(p["sev"]), -(p["cvss"]["score"] if p["cvss"] else 0), p["file"], p["line"]))
+
+        not_reviewed = sum(1 for p in prepared if p["ai"]["skipped"])
+        reviewer_on = bool(ai_mode.get("finding_reviewer") or ai_mode.get("vulnerability_finder"))
+        meta = {
+            "project": Path(project_path).name if project_path else "", "project_path": project_path,
+            "scan_id": str(scan_info.get("scan_id") or ""), "scan_time": str(scan_info.get("started_at") or ""),
+            "files_scanned": scan_info.get("files_scanned"),
+            "tools": ", ".join(sorted({p["tool"] for p in prepared if p["tool"]})),      # kept in the dashboard JSON only
+            "model": model, "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "delta": scan_data.get("delta") or {},
+            "sca_link": str(scan_info.get("sca_report_link") or scan_data.get("sca_report_link") or ""),
+        }
+        return meta, prepared
+
+    @staticmethod
+    def _build_portal(meta: Dict, prepared: List[Dict]) -> Dict[str, Any]:
+        return {
+            "schema": "appsec-dashboard/1",
+            "project": meta["project"] or "default", "project_path": meta["project_path"],
+            "scan_id": meta["scan_id"], "generated_at": meta["generated_at"],
+            "scanner": {"models": meta["model"], "files_scanned": meta["files_scanned"], "tools": meta["tools"]},
+            "summary": {s.lower(): sum(1 for p in prepared if p["sev"] == s) for s in SEV_ORDER} | {"total": len(prepared)},
+            "findings": [_portal_record(p) for p in prepared],
+        }
+
+    # ------------------------------------------------------------------ HTML
+    @staticmethod
+    def _render_html(meta: Dict, prepared: List[Dict]) -> str:
+        data = json.dumps({"meta": meta, "findings": prepared}, ensure_ascii=False, default=str)
+        # keep the JSON safe inside <script>: no closing tags / comment openers / JS line separators
+        data = (data.replace("</", "<\\/").replace("<!--", "<\\!--")
+                .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+        title = html_lib.escape("Code Security Report - %s" % (meta.get("project") or "scan"), quote=True)
+        return _TEMPLATE.replace("__TITLE__", title).replace("__REPORT_DATA__", data)
 
     @staticmethod
     def _build_html(scan_data: Dict) -> str:
-        stats = scan_data.get("stats", {}) or {}
-        scan_info = scan_data.get("scan_info", {}) or {}
-        ai_stats = scan_data.get("ai_review_stats", {}) or {}
+        """Kept for backward compatibility: scan_data -> full HTML string."""
+        meta, prepared = ReportGenerator._prepare(scan_data)
+        return ReportGenerator._render_html(meta, prepared)
 
-        findings = scan_data.get("findings", []) or []
-        if findings:
-            rows_html = ""
-            for f in findings:
-                sev = (f.get("severity") or "LOW").lower()
-                sev_upper = (f.get("severity") or "").upper()
-                verdict = f.get("ai_verdict") or "NEEDS_REVIEW"
-                verdict_class = verdict.lower().replace("_", "-")
-                fid = ReportGenerator._esc(f.get("finding_id", ""))
-                rel = ReportGenerator._esc(f.get("relative_path", ""))
-                line = f.get("line", 0)
-                rule = ReportGenerator._esc(f.get("rule_id", ""))
-                desc = ReportGenerator._esc((f.get("description") or f.get("title") or "")[:120])
-                reason = ReportGenerator._esc(f.get("ai_reason", "") or "")
-                remediation = ReportGenerator._esc(f.get("ai_remediation", "") or "")
-                evidence = ReportGenerator._esc((f.get("evidence") or "No context")[:15000])
 
-                # LOW/INFO = no AI details
-                is_low_priority = sev_upper in ("LOW", "INFO")
-
-                if is_low_priority:
-                    details_html = f"""
-                        <details>
-                            <summary><strong>{rule}</strong> — {desc}</summary>
-                            <pre class="code-block">{evidence}</pre>
-                        </details>
-                    """
-                else:
-                    details_html = f"""
-                        <details>
-                            <summary>{desc}...</summary>
-                            <p><strong>AI Reason:</strong> {reason or 'N/A'}</p>
-                            <p><strong>Remediation:</strong> {remediation or 'N/A'}</p>
-                            <pre class="code-block">{evidence}</pre>
-                        </details>
-                    """
-
-                rows_html += f"""
-                <tr>
-                    <td>{fid}</td>
-                    <td><span class="badge {sev}">{ReportGenerator._esc(f.get('severity',''))}</span></td>
-                    <td><span class="badge {verdict_class}">{ReportGenerator._esc(verdict)}</span></td>
-                    <td>{rel}</td>
-                    <td>{line}</td>
-                    <td>{rule}</td>
-                    <td>{details_html}</td>
-                </tr>
-                """
-        else:
-            rows_html = '<tr><td colspan="7" style="text-align:center;color:#888;">No findings</td></tr>'
-
-        history = scan_data.get("history", []) or []
-        if history:
-            hist_rows = ""
-            for h in history:
-                hist_rows += f"""
-                <tr>
-                    <td>{ReportGenerator._esc(h.get('finding_id',''))}</td>
-                    <td>{ReportGenerator._esc(h.get('event_type',''))}</td>
-                    <td>{ReportGenerator._esc(h.get('old_status','N/A') or 'N/A')}</td>
-                    <td>{ReportGenerator._esc(h.get('new_status','N/A') or 'N/A')}</td>
-                    <td>{ReportGenerator._esc(h.get('timestamp',''))}</td>
-                    <td>{ReportGenerator._esc(h.get('details','') or '')}</td>
-                </tr>
-                """
-        else:
-            hist_rows = '<tr><td colspan="6" style="text-align:center;color:#888;">No history</td></tr>'
-
-        # AI Review Stats HTML Block
-        ai_review_html = ""
-        if ai_stats and ai_stats.get("selected", 0) > 0:
-            priority_list = "".join([f"<li>{f}</li>" for f in ai_stats.get("highest_priority", [])])
-            ai_review_html = f"""
-            <div class="stat-card" style="grid-column: 1 / -1; text-align: left; padding: 20px;">
-                <h4 style="margin-top:0; color:#055160;">AI File Review Summary</h4>
-                <p style="margin: 0 0 10px 0; font-size: 0.9rem;">
-                    <strong>Files eligible:</strong> {ai_stats.get('eligible', 0)} |
-                    <strong>Selected:</strong> {ai_stats.get('selected', 0)} |
-                    <strong>Lines reviewed:</strong> {ai_stats.get('total_lines_reviewed', 0)} / {ai_stats.get('max_budget', 600)} budget |
-                    <strong>Skipped:</strong> {ai_stats.get('skipped', 0)}
-                </p>
-                <p style="margin: 0; font-size: 0.9rem;"><strong>Highest-priority files reviewed:</strong></p>
-                <ul style="margin: 5px 0 0 20px; font-size: 0.9rem; color: #495057;">{priority_list}</ul>
-            </div>
-            """
-
-        return f"""<!DOCTYPE html>
+# ============================================================================ HTML TEMPLATE
+_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Security Scan Report</title>
-    <style>
-        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8f9fa; color: #212529; margin: 0; padding: 20px; }}
-        .container {{ max-width: 1400px; margin: 0 auto; background: #fff; padding: 24px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }}
-        h1 {{ margin-top: 0; }}
-        .tabs {{ display: flex; border-bottom: 2px solid #dee2e6; margin-bottom: 20px; }}
-        .tab {{ padding: 10px 20px; cursor: pointer; border: 1px solid transparent; border-bottom: none; border-radius: 4px 4px 0 0; user-select: none; }}
-        .tab.active {{ background: #fff; border-color: #dee2e6; border-bottom-color: #fff; font-weight: bold; }}
-        .tab-content {{ display: none; }}
-        .tab-content.active {{ display: block; }}
-        .badge {{ padding: 4px 8px; border-radius: 4px; font-size: 0.8rem; font-weight: 600; text-transform: uppercase; display: inline-block; }}
-        .critical {{ background: #f8d7da; color: #842029; }}
-        .high {{ background: #fff3cd; color: #664d03; }}
-        .medium {{ background: #cff4fc; color: #055160; }}
-        .low {{ background: #d1e7dd; color: #0f5132; }}
-        .info {{ background: #e2e3e5; color: #41464b; }}
-        .true-positive {{ background: #f8d7da; color: #842029; }}
-        .false-positive {{ background: #d1e7dd; color: #0f5132; }}
-        .needs-review {{ background: #fff3cd; color: #664d03; }}
-        .fixed {{ background: #d1e7dd; color: #0f5132; }}
-        .skipped {{ background: #e2e3e5; color: #41464b; }}
-        .not-fixed {{ background: #f8d7da; color: #842029; }}
-        .partially-fixed {{ background: #fff3cd; color: #664d03; }}
-        .code-block {{ background: #212529; color: #f8f9fa; padding: 12px; border-radius: 6px; overflow-x: auto; font-family: "Courier New", monospace; font-size: 0.85rem; white-space: pre-wrap; word-break: break-word; max-height: 600px; overflow-y: auto; }}
-        table {{ width: 100%; border-collapse: collapse; }}
-        th, td {{ padding: 10px 12px; text-align: left; border-bottom: 1px solid #dee2e6; vertical-align: top; font-size: 0.92rem; }}
-        th {{ background: #e9ecef; font-weight: 600; }}
-        .stats-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 14px; margin-bottom: 24px; }}
-        .stat-card {{ background: #f8f9fa; padding: 14px; border-radius: 8px; text-align: center; border: 1px solid #dee2e6; }}
-        .stat-card h3 {{ margin: 0; font-size: 1.8rem; }}
-        .stat-card p {{ margin: 4px 0 0; color: #6c757d; font-size: 0.85rem; }}
-        .meta {{ color: #6c757d; font-size: 0.9rem; margin-bottom: 20px; }}
-    </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>__TITLE__</title>
+<style>
+:root{
+  --bg:#f4f6fb; --card:#fff; --line:#e3e8ef; --text:#1f2937; --muted:#6b7280; --brand:#4f46e5;
+  --crit:#b91c1c; --high:#ea580c; --med:#ca8a04; --low:#2563eb; --info:#6b7280;
+  --ok:#059669; --code-bg:#0f172a; --code-fg:#e2e8f0;
+}
+*{box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:20px;font-size:14px}
+.container{max-width:1700px;margin:0 auto}
+h1{margin:0 0 4px;font-size:1.5rem}
+.meta{color:var(--muted);font-size:.85rem;display:flex;flex-wrap:wrap;gap:6px 18px;margin-bottom:14px}
+.meta b{color:var(--text);font-weight:600}
+.banner{display:none;background:#eef2ff;border:1px solid #c7d2fe;color:#3730a3;padding:10px 14px;border-radius:10px;margin-bottom:14px;font-size:.88rem}
+.banner.show{display:block}
+.stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px;margin-bottom:14px}
+.stat-card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;text-align:center;cursor:pointer;transition:box-shadow .15s,border-color .15s}
+.stat-card:hover{box-shadow:0 2px 8px rgba(0,0,0,.08)}
+.stat-card.active{border-color:var(--brand);box-shadow:0 0 0 2px rgba(79,70,229,.25)}
+.stat-card h3{margin:0;font-size:1.6rem}
+.stat-card p{margin:3px 0 0;color:var(--muted);font-size:.78rem}
+.charts{display:grid;grid-template-columns:minmax(260px,1fr) 1.3fr 1.3fr;gap:12px;margin-bottom:14px}
+@media(max-width:1000px){.charts{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+.card h3{margin:0 0 10px;font-size:.92rem}
+.donut-wrap{display:flex;align-items:center;gap:16px}
+.legend{display:flex;flex-direction:column;gap:5px;font-size:.84rem}
+.legend button{background:none;border:0;padding:2px 4px;text-align:left;cursor:pointer;display:flex;align-items:center;gap:7px;border-radius:5px;font:inherit}
+.legend button:hover{background:#f3f4f6}
+.dot{width:10px;height:10px;border-radius:50%;display:inline-block}
+.bars{display:flex;flex-direction:column;gap:7px}
+.bar-row{display:grid;grid-template-columns:minmax(90px,38%) 1fr 28px;align-items:center;gap:8px;font-size:.82rem;cursor:pointer}
+.bar-row:hover .bar-label{color:var(--brand)}
+.bar-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bar-track{height:10px;background:#eef0f4;border-radius:6px;overflow:hidden}
+.bar-fill{height:100%;background:var(--brand);border-radius:6px}
+.bar-n{text-align:right;color:var(--muted);font-variant-numeric:tabular-nums}
+.empty{color:var(--muted);font-size:.85rem}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 12px;padding:10px 12px;background:var(--card);border:1px solid var(--line);border-radius:12px}
+.toolbar button,.toolbar select,.toolbar input[type=text]{padding:7px 11px;border-radius:8px;border:1px solid #d1d5db;background:#fff;font-size:.85rem;font-family:inherit}
+.toolbar button{cursor:pointer;font-weight:500}
+.toolbar button:hover{background:#f3f4f6}
+.toolbar .primary{background:var(--brand);color:#fff;border-color:var(--brand)}
+.toolbar .success{background:#059669;color:#fff;border-color:#059669}
+.toolbar .danger{background:#dc2626;color:#fff;border-color:#dc2626}
+.toolbar .warning{background:#ea580c;color:#fff;border-color:#ea580c}
+.toolbar .primary:hover,.toolbar .success:hover,.toolbar .danger:hover,.toolbar .warning:hover{opacity:.9;background:inherit}
+.toolbar .sp{flex:1}
+.toolbar label{font-size:.82rem;color:var(--muted);display:flex;align-items:center;gap:5px}
+.tbl-wrap{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:auto}
+table{width:100%;border-collapse:collapse}
+th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+th{background:#f9fafb;font-size:.74rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);position:sticky;top:0;z-index:2;white-space:nowrap}
+tr.frow{cursor:pointer}
+tr.frow:hover{background:#f8faff}
+tr.frow.is-hidden-item{opacity:.5}
+.c-num{width:42px;color:var(--muted);font-weight:600}
+.c-sev{width:96px}
+.c-verdict{width:158px}
+.c-ai{width:120px}
+.c-cvss{width:92px}
+.c-act{width:110px;white-space:nowrap}
+.badge{display:inline-block;padding:3px 9px;border-radius:999px;font-size:.72rem;font-weight:700;letter-spacing:.03em;color:#fff;text-transform:uppercase}
+.sev-CRITICAL{background:var(--crit)}.sev-HIGH{background:var(--high)}.sev-MEDIUM{background:var(--med)}.sev-LOW{background:var(--low)}.sev-INFO{background:var(--info)}
+.vname{font-weight:600;font-size:.95rem}
+.vloc{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.78rem;color:#374151;margin-top:3px;word-break:break-all}
+.vloc .ln{color:#b91c1c;font-weight:700}
+.vmeta{margin-top:4px;display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.chip{display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border-radius:999px;font-size:.72rem;font-weight:600;border:1px solid var(--line);background:#f9fafb;color:#374151;text-decoration:none}
+a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
+.chip.warn{background:#fffbeb;border-color:#fde68a;color:#92400e}
+.chip.man{background:#fff7ed;border-color:#fed7aa;color:#9a3412}
+.vid{font-family:ui-monospace,monospace;font-size:.72rem;color:var(--muted)}
+.verdict-select{width:100%;padding:5px 6px;border-radius:7px;border:1px solid #d1d5db;font-size:.78rem;background:#fff}
+.verdict-select:disabled{background:#f9fafb;color:#374151;opacity:1}
+.v-TRUE_POSITIVE{border-left:4px solid #dc2626}.v-FALSE_POSITIVE{border-left:4px solid #059669}.v-NEEDS_REVIEW{border-left:4px solid #d97706}.v-NOT_REVIEWED{border-left:4px solid #9ca3af}
+.mini{height:6px;background:#eef0f4;border-radius:5px;overflow:hidden;margin-top:4px}
+.mini>i{display:block;height:100%;background:var(--ok)}
+.small{font-size:.78rem;color:var(--muted)}
+.cvss{display:inline-block;min-width:42px;text-align:center;padding:2px 7px;border-radius:7px;font-weight:700;font-size:.8rem;color:#fff}
+.cv-CRITICAL{background:var(--crit)}.cv-HIGH{background:var(--high)}.cv-MEDIUM{background:var(--med)}.cv-LOW{background:var(--low)}.cv-NONE{background:var(--info)}
+.btn-sm{padding:4px 9px;border-radius:7px;border:1px solid #d1d5db;background:#fff;cursor:pointer;font-size:.78rem}
+.btn-sm:hover{background:#f3f4f6}
+.btn-view{background:var(--brand);color:#fff;border-color:var(--brand)}
+.btn-view:hover{background:#4338ca}
+.print-only{display:none}
+.dup-list{font-size:.8rem;margin:6px 0 0;padding-left:18px}
+.hint{color:var(--muted);font-size:.8rem;margin:8px 2px}
+
+/* drawer */
+#drawer-backdrop{display:none;position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:900}
+#drawer-backdrop.show{display:block}
+#drawer{position:fixed;top:0;right:0;height:100%;width:min(820px,100%);background:#fff;z-index:910;box-shadow:-8px 0 30px rgba(0,0,0,.2);transform:translateX(102%);transition:transform .2s ease;display:flex;flex-direction:column}
+#drawer.show{transform:none}
+.dr-head{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;gap:10px;align-items:flex-start}
+.dr-head h2{margin:0;font-size:1.1rem;line-height:1.3}
+.dr-head .sub{color:var(--muted);font-size:.78rem;margin-top:3px;font-family:ui-monospace,monospace}
+.dr-nav{margin-left:auto;display:flex;gap:6px;flex-shrink:0}
+.dr-body{padding:16px 18px 30px;overflow-y:auto;flex:1}
+.sec{margin-bottom:18px}
+.sec>h4{margin:0 0 6px;font-size:.78rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);display:flex;align-items:center;gap:8px}
+.sec .txt{white-space:pre-wrap;word-break:break-word;line-height:1.55}
+.src{font-size:.66rem;font-weight:600;letter-spacing:.03em;padding:1px 7px;border-radius:999px;text-transform:none}
+.src-ai{background:#ede9fe;color:#5b21b6}.src-kb{background:#e0f2fe;color:#075985}.src-scanner{background:#f3f4f6;color:#374151}.src-manual{background:#fff7ed;color:#9a3412}.src-generic{background:#f3f4f6;color:#6b7280}
+.box{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:#fafafa}
+.box.fix{background:#ecfdf5;border-color:#a7f3d0}
+.box.risk{background:#fef2f2;border-color:#fecaca}
+.box.ai{background:#f5f3ff;border-color:#ddd6fe}
+.where{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;margin-bottom:8px;font-size:.85rem}
+.where code{background:#f3f4f6;padding:2px 6px;border-radius:5px;font-size:.8rem;word-break:break-all}
+.code{background:var(--code-bg);color:var(--code-fg);border-radius:10px;overflow:hidden;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.8rem}
+.code-top{display:flex;justify-content:space-between;align-items:center;padding:6px 12px;background:#1e293b;color:#94a3b8;font-size:.72rem}
+.code-top button{background:#334155;color:#e2e8f0;border:0;border-radius:6px;padding:3px 9px;cursor:pointer;font-size:.72rem}
+.code-top button:hover{background:#475569}
+.code-scroll{overflow:auto;max-height:420px;padding:6px 0}
+.cl{display:flex;min-width:max-content}
+.cl .n{flex:0 0 52px;text-align:right;padding:0 12px 0 0;color:#64748b;user-select:none}
+.cl .t{white-space:pre;padding-right:16px}
+.cl.hit{background:rgba(239,68,68,.22);box-shadow:inset 3px 0 0 #ef4444}
+.cl.hit .n{color:#fca5a5;font-weight:700}
+.cl.hit .n::before{content:"\25B6 ";font-size:.6rem}
+.tk-k{color:#c4b5fd}.tk-s{color:#86efac}.tk-c{color:#64748b;font-style:italic}.tk-n{color:#fdba74}.tk-f{color:#7dd3fc}.tk-t{color:#fde68a}
+.pre-plain{margin:0;padding:12px;white-space:pre-wrap;word-break:break-word}
+.kv{display:grid;grid-template-columns:130px 1fr;gap:6px 12px;font-size:.86rem}
+.kv dt{color:var(--muted)}.kv dd{margin:0}
+.meter{height:8px;background:#e5e7eb;border-radius:6px;overflow:hidden;width:180px;display:inline-block;vertical-align:middle;margin-right:8px}
+.meter>i{display:block;height:100%;background:#7c3aed}
+.score-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.score-big{font-size:1.6rem;font-weight:800;color:#fff;border-radius:10px;padding:4px 14px}
+.vec{font-family:ui-monospace,monospace;font-size:.76rem;color:#374151;word-break:break-all}
+.dr-foot{border-top:1px solid var(--line);padding:10px 18px;display:flex;gap:10px;align-items:center;background:#f9fafb;flex-wrap:wrap}
+
+/* modal */
+.modal-backdrop{display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:1000;align-items:flex-start;justify-content:center;overflow-y:auto;padding:30px 20px}
+.modal-backdrop.show{display:flex}
+.modal{background:#fff;max-width:860px;width:100%;border-radius:12px;padding:22px;box-shadow:0 8px 32px rgba(0,0,0,.25)}
+.modal h2{margin-top:0}
+.modal label{display:block;font-weight:600;font-size:.82rem;margin:12px 0 4px}
+.modal input,.modal select,.modal textarea{width:100%;padding:8px 10px;border:1px solid #d1d5db;border-radius:8px;font-size:.9rem;font-family:inherit}
+.modal textarea{resize:vertical;min-height:60px}
+.modal textarea.codefield{font-family:ui-monospace,monospace;font-size:.82rem}
+.modal .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.modal .row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px}
+.modal-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}
+.modal-actions button{padding:9px 18px;border-radius:8px;border:1px solid #d1d5db;cursor:pointer;font-size:.9rem;background:#fff}
+.modal-actions .save{background:#059669;color:#fff;border-color:#059669}
+
+@media print{
+  body{background:#fff;padding:0;font-size:10pt}
+  .toolbar,.no-print,.c-act,#drawer,#drawer-backdrop,.charts,.stats-grid,.banner,.hint{display:none!important}
+  .tbl-wrap{border:0;overflow:visible}
+  tr.is-hidden-item{display:none!important}
+  tr.frow{page-break-inside:avoid}
+  .print-only{display:block;margin-top:8px;font-size:9pt}
+  .print-only h5{margin:6px 0 2px;font-size:8.5pt;text-transform:uppercase;color:#555}
+  .print-only p{margin:0;white-space:pre-wrap}
+  .print-only pre{background:#f3f4f6;color:#111;padding:6px;border-radius:4px;white-space:pre-wrap;font-size:8pt;margin:2px 0}
+  .verdict-select{border:0;background:transparent;font-weight:700;appearance:none}
+  .badge,.cvss{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  th{position:static;background:#ddd!important}
+}
+</style>
 </head>
 <body>
-    <div class="container">
-        <h1>Source-Code Security Report</h1>
-        <p class="meta">
-            Scan ID: <strong>{ReportGenerator._esc(scan_info.get('scan_id', 'N/A'))}</strong> |
-            Date: <strong>{ReportGenerator._esc(scan_info.get('started_at', 'N/A'))}</strong> |
-            Project: <strong>{ReportGenerator._esc(scan_info.get('project_path', 'N/A'))}</strong> |
-            Model: <strong>{ReportGenerator._esc(scan_info.get('model_name', 'N/A'))}</strong>
-        </p>
+<div class="container">
+  <h1>&#128737;&#65039; Code Security Report</h1>
+  <div class="meta" id="meta"></div>
+  <div class="banner" id="ai-banner"></div>
 
-        <div class="stats-grid">
-            {ai_review_html}
-            <div class="stat-card"><h3>{stats.get('total', 0)}</h3><p>Total Findings</p></div>
-            <div class="stat-card"><h3 style="color:#842029">{stats.get('critical', 0)}</h3><p>Critical</p></div>
-            <div class="stat-card"><h3 style="color:#664d03">{stats.get('high', 0)}</h3><p>High</p></div>
-            <div class="stat-card"><h3 style="color:#055160">{stats.get('medium', 0)}</h3><p>Medium</p></div>
-            <div class="stat-card"><h3 style="color:#0f5132">{stats.get('low', 0)}</h3><p>Low</p></div>
-            <div class="stat-card"><h3 style="color:#842029">{stats.get('true_positives', 0)}</h3><p>True Positives</p></div>
-        </div>
+  <div class="stats-grid" id="stats"></div>
 
-        <div class="tabs">
-            <div class="tab active" data-tab="findings">Findings</div>
-            <div class="tab" data-tab="history">History</div>
-        </div>
+  <div class="charts no-print">
+    <div class="card"><h3>Findings by severity</h3><div class="donut-wrap"><svg id="donut" width="130" height="130" viewBox="0 0 42 42" aria-label="Findings by severity"></svg><div class="legend" id="legend"></div></div></div>
+    <div class="card"><h3>Top vulnerability types <span class="small">(click to filter)</span></h3><div class="bars" id="chart-types"></div></div>
+    <div class="card"><h3>Most affected files <span class="small">(click to filter)</span></h3><div class="bars" id="chart-files"></div></div>
+  </div>
 
-        <div id="findings" class="tab-content active">
-            <table>
-                <thead>
-                    <tr>
-                        <th>ID</th><th>Severity</th><th>Verdict</th>
-                        <th>File</th><th>Line</th><th>Rule</th><th>Details</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {rows_html}
-                </tbody>
-            </table>
-        </div>
+  <div class="toolbar no-print">
+    <strong>Filters:</strong>
+    <select id="filter-sev">
+      <option value="">All severities</option>
+      <option value="CRITICAL">Critical only</option>
+      <option value="HIGH">High only</option>
+      <option value="MEDIUM">Medium only</option>
+      <option value="LOW">Low only</option>
+      <option value="INFO">Info only</option>
+    </select>
+    <select id="filter-verdict">
+      <option value="">All verdicts</option>
+      <option value="TRUE_POSITIVE">True Positives</option>
+      <option value="FALSE_POSITIVE">False Positives</option>
+      <option value="NEEDS_REVIEW">Needs Review</option>
+      <option value="NOT_REVIEWED">Not reviewed by AI</option>
+    </select>
+    <input type="text" id="search-box" placeholder="&#128269; Search name, file, CWE, rule...">
+    <select id="sort-by" title="Sort">
+      <option value="sev">Sort: Severity</option>
+      <option value="cvss">Sort: CVSS</option>
+      <option value="file">Sort: File</option>
+      <option value="ai">Sort: AI confidence</option>
+    </select>
+    <label><input type="checkbox" id="show-hidden"> Show hidden</label>
+    <span class="sp"></span>
+    <button class="warning" id="btn-add-manual">&#10133; Add Manual Finding</button>
+    <button class="primary" id="btn-edit-toggle">&#9999;&#65039; Edit Mode: OFF</button>
+    <button class="success" id="btn-pdf">&#128229; PDF</button>
+    <button class="primary" id="btn-csv">&#128202; CSV</button>
+    <button class="primary" id="btn-portal" title="Download JSON to upload in the AppSec Dashboard (hidden findings removed, your verdicts applied)">&#128190; Dashboard JSON</button>
+    <button id="btn-json" title="Only your edits (verdicts, hidden, manual findings)">&#128221; Edits JSON</button>
+    <button class="danger" id="btn-reset">&#128260; Reset</button>
+  </div>
+  <div class="hint no-print">Click any row to open the full details: code, description, impact, fix, AI analysis and references. Use &larr; &rarr; to move between findings, Esc to close.</div>
 
-        <div id="history" class="tab-content">
-            <table>
-                <thead>
-                    <tr>
-                        <th>Finding ID</th><th>Event</th><th>Old Status</th>
-                        <th>New Status</th><th>Date</th><th>Details</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {hist_rows}
-                </tbody>
-            </table>
-        </div>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr>
+        <th class="c-num">#</th>
+        <th class="c-sev">Severity</th>
+        <th>Vulnerability / Location</th>
+        <th class="c-verdict">Verdict</th>
+        <th class="c-ai">AI confidence</th>
+        <th class="c-cvss">CVSS</th>
+        <th class="c-act no-print">Actions</th>
+      </tr></thead>
+      <tbody id="findings-body"></tbody>
+    </table>
+  </div>
+</div>
+
+<div id="drawer-backdrop"></div>
+<aside id="drawer" aria-hidden="true">
+  <div class="dr-head">
+    <div style="min-width:0"><div id="dr-sev"></div><h2 id="dr-title"></h2><div class="sub" id="dr-sub"></div></div>
+    <div class="dr-nav">
+      <button class="btn-sm" id="dr-prev" title="Previous (&larr;)">&larr;</button>
+      <button class="btn-sm" id="dr-next" title="Next (&rarr;)">&rarr;</button>
+      <button class="btn-sm" id="dr-close" title="Close (Esc)">&#10005;</button>
     </div>
+  </div>
+  <div class="dr-body" id="dr-body"></div>
+  <div class="dr-foot" id="dr-foot"></div>
+</aside>
 
-    <script>
-        document.querySelectorAll('.tab').forEach(t => {{
-            t.addEventListener('click', () => {{
-                document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
-                document.querySelectorAll('.tab-content').forEach(x => x.classList.remove('active'));
-                t.classList.add('active');
-                document.getElementById(t.dataset.tab).classList.add('active');
-            }});
-        }});
-    </script>
+<div class="modal-backdrop" id="modal-backdrop">
+  <div class="modal">
+    <h2>&#10133; Add Manual Finding</h2>
+    <p class="small" style="margin-top:0">Add something the scanner missed. Only the name is required.</p>
+    <div class="row3">
+      <div><label>Severity *</label>
+        <select id="m-severity"><option value="CRITICAL">CRITICAL</option><option value="HIGH" selected>HIGH</option><option value="MEDIUM">MEDIUM</option><option value="LOW">LOW</option></select></div>
+      <div><label>Verdict</label>
+        <select id="m-verdict"><option value="TRUE_POSITIVE" selected>TRUE_POSITIVE</option><option value="FALSE_POSITIVE">FALSE_POSITIVE</option><option value="NEEDS_REVIEW">NEEDS_REVIEW</option></select></div>
+      <div><label>CWE (optional)</label><input type="text" id="m-cwe" placeholder="CWE-89"></div>
+    </div>
+    <label>Vulnerability Name *</label>
+    <input type="text" id="m-title" placeholder="e.g. Hardcoded API key in config.js">
+    <div class="row">
+      <div><label>File Path</label><input type="text" id="m-file" placeholder="src/config.js"></div>
+      <div><label>Line Number</label><input type="number" id="m-line" placeholder="42" min="1"></div>
+    </div>
+    <label>Rule ID / Category (optional)</label>
+    <input type="text" id="m-rule" placeholder="e.g. custom.manual.hardcoded-key">
+    <label>Description</label>
+    <textarea id="m-description" placeholder="Explain the vulnerability..."></textarea>
+    <label>Impact</label>
+    <textarea id="m-impact" placeholder="Business / technical impact..."></textarea>
+    <label>Solution</label>
+    <textarea id="m-remediation" placeholder="How to fix..."></textarea>
+    <label>Code Snippet / Evidence</label>
+    <textarea id="m-evidence" class="codefield" rows="6" placeholder="Paste code snippet here..."></textarea>
+    <label>OWASP (optional)</label>
+    <input type="text" id="m-owasp" placeholder="e.g. A03:2021 - Injection">
+    <div class="modal-actions">
+      <button id="btn-modal-cancel">Cancel</button>
+      <button class="save" id="btn-modal-save">Save Finding</button>
+    </div>
+  </div>
+</div>
+
+<script type="application/json" id="report-data">__REPORT_DATA__</script>
+<script>
+(function () {
+  'use strict';
+  var REPORT = JSON.parse(document.getElementById('report-data').textContent);
+  var META = REPORT.meta || {};
+  var SERVER = REPORT.findings || [];
+
+  // ---- persisted user state (same keys as before, so old edits keep working) ----
+  var VERDICT_KEY = 'scanner_verdicts_v1', DELETED_KEY = 'scanner_deleted_v1', MANUAL_KEY = 'scanner_manual_findings_v1';
+  function load(k, d) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } }
+  function save(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  var userVerdicts = load(VERDICT_KEY, {});
+  var deletedIds = new Set(load(DELETED_KEY, []));
+  var manualFindings = load(MANUAL_KEY, []);
+  var editMode = false, showHidden = false, openId = null, shownIds = [];
+
+  var SEV_ORDER = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO'];
+  var SEV_COLOR = {CRITICAL: '#b91c1c', HIGH: '#ea580c', MEDIUM: '#ca8a04', LOW: '#2563eb', INFO: '#6b7280'};
+  var VERDICTS = ['TRUE_POSITIVE', 'FALSE_POSITIVE', 'NEEDS_REVIEW', 'NOT_REVIEWED'];
+  var VERDICT_LABEL = {TRUE_POSITIVE: 'TRUE_POSITIVE', FALSE_POSITIVE: 'FALSE_POSITIVE', NEEDS_REVIEW: 'NEEDS_REVIEW', NOT_REVIEWED: 'NOT_REVIEWED'};
+
+  function $(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+    });
+  }
+  function sevRank(s) { var i = SEV_ORDER.indexOf(s); return i < 0 ? 9 : i; }
+
+  // ---- snippet parsing (for manual findings; server findings arrive parsed) ----
+  var NUM_LINE = /^(>>>)?\s*(\d+) \| ?(.*)$/;
+  function parseSnippet(text, hitLine) {
+    var raw = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+    var parsed = [], numbered = 0;
+    raw.forEach(function (l) { var m = NUM_LINE.exec(l); if (m) numbered++; parsed.push(m); });
+    var lines = [];
+    if (numbered && numbered >= raw.length / 2) {
+      parsed.forEach(function (m, i) {
+        if (m) lines.push({n: parseInt(m[2], 10), t: m[3], hit: !!m[1] || (hitLine && parseInt(m[2], 10) === hitLine)});
+        else lines.push({n: null, t: raw[i], hit: false});
+      });
+    } else {
+      raw.forEach(function (l) { lines.push({n: null, t: l, hit: false}); });
+    }
+    return {lines: lines, plain: lines.map(function (l) { return l.t; }).join('\n')};
+  }
+
+  // ---- manual finding -> same shape as server findings ----
+  function manualToP(m) {
+    var cweNum = (/(\d+)/.exec(m.cwe || '') || [])[1];
+    var line = parseInt(m.line, 10) || 0;
+    var sn = m.evidence ? parseSnippet(m.evidence, line) : {lines: [], plain: ''};
+    return {
+      id: m.finding_id, stable_id: m.finding_id, manual: true, sev: m.severity, name: m.title,
+      file: m.file || '', line: line, column: 0, lang: '', tool: 'manual', rule_id: m.rule_id || 'manual.finding',
+      scanner_conf: '', cwe: cweNum ? [{num: cweNum, label: 'CWE-' + cweNum, url: 'https://cwe.mitre.org/data/definitions/' + cweNum + '.html'}] : [],
+      owasp: m.owasp ? {label: m.owasp, url: '', inferred: false} : null, cvss: null,
+      found: '', about: m.description || '', about_src: 'manual', impact: m.impact || '', impact_src: 'manual',
+      fix: m.remediation || '', fix_src: 'manual',
+      snippet: {lines: sn.lines, plain: sn.plain, start: sn.lines.length && sn.lines[0].n || 0, hit: line, numbered: sn.lines.some(function (l) { return l.n != null; })},
+      ai: {verdict: 'NOT_REVIEWED', conf_pct: null, conf_label: '', reason: '', model: '', skipped: true, skip_reason: 'Added manually'},
+      verdict: m.verdict, dups: {count: 1, locations: []}, refs: [], first_seen: m.created_at || '', scan_status: 'MANUAL'
+    };
+  }
+
+  function allFindings() { return SERVER.concat(manualFindings.map(manualToP)); }
+  function effVerdict(p) { return userVerdicts[p.id] || p.verdict || 'NOT_REVIEWED'; }
+  function isHidden(p) { return deletedIds.has(p.id); }
+
+  // ---- filtering / sorting ----
+  function currentList() {
+    var sev = $('filter-sev').value, ver = $('filter-verdict').value, q = $('search-box').value.toLowerCase().trim();
+    var sortBy = $('sort-by').value;
+    var list = allFindings().filter(function (p) {
+      if (isHidden(p) && !showHidden) return false;
+      if (sev && p.sev !== sev) return false;
+      if (ver && effVerdict(p) !== ver) return false;
+      if (q) {
+        var hay = [p.name, p.file, p.rule_id, p.id, p.tool, p.found, p.cwe.map(function (c) { return c.label; }).join(' ')].join(' ').toLowerCase();
+        if (hay.indexOf(q) < 0) return false;
+      }
+      return true;
+    });
+    list.sort(function (a, b) {
+      if (sortBy === 'cvss') return ((b.cvss && b.cvss.score) || 0) - ((a.cvss && a.cvss.score) || 0) || sevRank(a.sev) - sevRank(b.sev);
+      if (sortBy === 'file') return String(a.file).localeCompare(String(b.file)) || (a.line - b.line);
+      if (sortBy === 'ai') return ((b.ai.conf_pct || -1) - (a.ai.conf_pct || -1)) || sevRank(a.sev) - sevRank(b.sev);
+      return sevRank(a.sev) - sevRank(b.sev) || (((b.cvss && b.cvss.score) || 0) - ((a.cvss && a.cvss.score) || 0)) || String(a.file).localeCompare(String(b.file)) || (a.line - b.line);
+    });
+    return list;
+  }
+
+  // ---- table ----
+  function verdictSelect(p) {
+    var cur = effVerdict(p);
+    var o = VERDICTS.map(function (v) { return '<option value="' + v + '"' + (v === cur ? ' selected' : '') + '>' + esc(VERDICT_LABEL[v]) + '</option>'; }).join('');
+    return '<select class="verdict-select v-' + esc(cur) + '" data-fid="' + esc(p.id) + '"' + (editMode ? '' : ' disabled') + '>' + o + '</select>';
+  }
+  function aiCell(p) {
+    var a = p.ai || {};
+    if (a.skipped || (a.conf_pct == null && !a.conf_label)) return '<span class="small">' + (a.skipped ? 'not reviewed' : '&ndash;') + '</span>';
+    var pct = a.conf_pct == null ? 0 : a.conf_pct;
+    var txt = a.conf_pct != null ? Math.round(pct) + '%' : esc(a.conf_label);
+    return '<div><b>' + txt + '</b></div><div class="mini"><i style="width:' + pct + '%"></i></div>';
+  }
+  function cvssChip(p) {
+    if (!p.cvss) return '<span class="small">&ndash;</span>';
+    return '<span class="cvss cv-' + esc(p.cvss.severity) + '" title="CVSS v3.1 ' + esc(p.cvss.source) + '">' + p.cvss.score.toFixed(1) + '</span>' +
+           '<div class="small">' + esc(p.cvss.source === 'estimated' ? 'estimated' : 'reported') + '</div>';
+  }
+  function cweChips(p) {
+    return p.cwe.map(function (c) { return '<a class="chip" href="' + esc(c.url) + '" target="_blank" rel="noopener noreferrer" data-stop="1" title="Open on MITRE">' + esc('CWE-' + c.num) + '</a>'; }).join('');
+  }
+  function printBlock(p) {
+    var out = '<div class="print-only">';
+    if (p.found) out += '<h5>What was found</h5><p>' + esc(p.found) + '</p>';
+    if (p.about) out += '<h5>Description</h5><p>' + esc(p.about) + '</p>';
+    if (p.impact) out += '<h5>Impact</h5><p>' + esc(p.impact) + '</p>';
+    if (p.fix) out += '<h5>Solution</h5><p>' + esc(p.fix) + '</p>';
+    if (p.snippet && p.snippet.lines.length) {
+      out += '<h5>Code</h5><pre>' + esc(p.snippet.lines.map(function (l) { return (l.hit ? '>> ' : '   ') + (l.n != null ? String(l.n) + ' | ' : '') + l.t; }).join('\n')) + '</pre>';
+    }
+    return out + '</div>';
+  }
+  function rowHtml(p, idx) {
+    var loc = p.file ? esc(p.file) + (p.line ? ' : <span class="ln">' + p.line + '</span>' : '') : '&ndash;';
+    var meta = cweChips(p);
+    if (p.manual) meta += '<span class="chip man">manual</span>';
+    if (p.dups && p.dups.count > 1) meta += '<span class="chip warn" title="Same issue found in several places">&#9888; ' + p.dups.count + ' locations</span>';
+    if (isHidden(p)) meta += '<span class="chip">hidden</span>';
+    return '<tr class="frow' + (isHidden(p) ? ' is-hidden-item' : '') + '" data-fid="' + esc(p.id) + '">' +
+      '<td class="c-num">' + idx + '</td>' +
+      '<td class="c-sev"><span class="badge sev-' + esc(p.sev) + '">' + esc(p.sev) + '</span></td>' +
+      '<td><div class="vname">' + esc(p.name) + '</div><div class="vloc">' + loc + '</div>' +
+        '<div class="vmeta">' + meta + '<span class="vid">' + esc(p.id) + ' &middot; ' + esc(p.rule_id) + '</span></div>' + printBlock(p) + '</td>' +
+      '<td class="c-verdict">' + verdictSelect(p) + '</td>' +
+      '<td class="c-ai">' + aiCell(p) + '</td>' +
+      '<td class="c-cvss">' + cvssChip(p) + '</td>' +
+      '<td class="c-act no-print"><button class="btn-sm btn-view" data-act="view" data-fid="' + esc(p.id) + '">Details</button> ' +
+        '<button class="btn-sm" data-act="hide" data-fid="' + esc(p.id) + '" title="' + (isHidden(p) ? 'Restore' : 'Hide from report') + '">' + (isHidden(p) ? '&#8617;' : '&#128465;') + '</button></td></tr>';
+  }
+
+  // ---- stats + charts ----
+  function statCard(id, val, label, color, filterKey, filterVal) {
+    return '<div class="stat-card" data-fk="' + (filterKey || '') + '" data-fv="' + (filterVal || '') + '"><h3 id="' + id + '"' + (color ? ' style="color:' + color + '"' : '') + '>' + val + '</h3><p>' + label + '</p></div>';
+  }
+  function renderStats(list) {
+    var all = allFindings(), vis = all.filter(function (p) { return !isHidden(p); });
+    function cnt(s) { return vis.filter(function (p) { return p.sev === s; }).length; }
+    function cv(v) { return vis.filter(function (p) { return effVerdict(p) === v; }).length; }
+    $('stats').innerHTML =
+      statCard('stat-shown', list.length, 'Shown', '', '', '') +
+      statCard('stat-crit', cnt('CRITICAL'), 'Critical', SEV_COLOR.CRITICAL, 'sev', 'CRITICAL') +
+      statCard('stat-high', cnt('HIGH'), 'High', SEV_COLOR.HIGH, 'sev', 'HIGH') +
+      statCard('stat-med', cnt('MEDIUM'), 'Medium', SEV_COLOR.MEDIUM, 'sev', 'MEDIUM') +
+      statCard('stat-low', cnt('LOW'), 'Low', SEV_COLOR.LOW, 'sev', 'LOW') +
+      statCard('stat-tp', cv('TRUE_POSITIVE'), 'True Positives', '#b91c1c', 'verdict', 'TRUE_POSITIVE') +
+      statCard('stat-fp', cv('FALSE_POSITIVE'), 'False Positives', '#059669', 'verdict', 'FALSE_POSITIVE') +
+      statCard('stat-nr', cv('NEEDS_REVIEW'), 'Needs Review', '#d97706', 'verdict', 'NEEDS_REVIEW') +
+      statCard('stat-skip', cv('NOT_REVIEWED'), 'AI Not Reviewed', '#6b7280', 'verdict', 'NOT_REVIEWED') +
+      statCard('stat-manual', manualFindings.length, 'Manual Adds', '#ea580c', '', '') +
+      statCard('stat-hidden', all.length - vis.length, 'Hidden', '#6b7280', '', '');
+    var s = $('filter-sev').value, v = $('filter-verdict').value;
+    Array.prototype.forEach.call(document.querySelectorAll('.stat-card'), function (c) {
+      var fk = c.getAttribute('data-fk'), fv = c.getAttribute('data-fv');
+      c.classList.toggle('active', (fk === 'sev' && s === fv) || (fk === 'verdict' && v === fv));
+    });
+  }
+  function renderDonut(vis) {
+    var total = vis.length, svg = $('donut'), legend = $('legend');
+    var C = 2 * Math.PI * 15.9155, off = 0, html = '<circle cx="21" cy="21" r="15.9155" fill="none" stroke="#eef0f4" stroke-width="6"></circle>';
+    var lg = '';
+    SEV_ORDER.forEach(function (s) {
+      var n = vis.filter(function (p) { return p.sev === s; }).length;
+      if (!n && s === 'INFO') return;
+      if (n) {
+        var len = n / total * C;
+        html += '<circle cx="21" cy="21" r="15.9155" fill="none" stroke="' + SEV_COLOR[s] + '" stroke-width="6" stroke-dasharray="' + len + ' ' + (C - len) + '" stroke-dashoffset="' + (-off) + '" transform="rotate(-90 21 21)"></circle>';
+        off += len;
+      }
+      lg += '<button data-sev="' + s + '"><span class="dot" style="background:' + SEV_COLOR[s] + '"></span>' + s.charAt(0) + s.slice(1).toLowerCase() + ' <b>' + n + '</b></button>';
+    });
+    html += '<text x="21" y="22.5" text-anchor="middle" font-size="8" font-weight="700" fill="#1f2937">' + total + '</text>';
+    svg.innerHTML = html;
+    legend.innerHTML = lg;
+  }
+  function renderBars(el, rows, kind) {
+    if (!rows.length) { el.innerHTML = '<div class="empty">No data</div>'; return; }
+    var max = rows[0][1];
+    el.innerHTML = rows.map(function (r) {
+      return '<div class="bar-row" data-q="' + esc(r[0]) + '" title="' + esc(r[0]) + '"><div class="bar-label">' + esc(r[0]) + '</div><div class="bar-track"><div class="bar-fill" style="width:' + (r[1] / max * 100) + '%"></div></div><div class="bar-n">' + r[1] + '</div></div>';
+    }).join('');
+  }
+  function topCounts(vis, keyFn) {
+    var m = {};
+    vis.forEach(function (p) { var k = keyFn(p); if (k) m[k] = (m[k] || 0) + 1; });
+    return Object.keys(m).map(function (k) { return [k, m[k]]; }).sort(function (a, b) { return b[1] - a[1] || a[0].localeCompare(b[0]); }).slice(0, 6);
+  }
+  function renderCharts() {
+    var vis = allFindings().filter(function (p) { return !isHidden(p); });
+    renderDonut(vis);
+    renderBars($('chart-types'), topCounts(vis, function (p) { return p.name; }));
+    renderBars($('chart-files'), topCounts(vis, function (p) { return p.file; }));
+  }
+
+  function render() {
+    var list = currentList();
+    shownIds = list.map(function (p) { return p.id; });
+    $('findings-body').innerHTML = list.length ? list.map(function (p, i) { return rowHtml(p, i + 1); }).join('') :
+      '<tr><td colspan="7" style="text-align:center;color:#6b7280;padding:24px">No findings match the current filters.</td></tr>';
+    renderStats(list);
+    renderCharts();
+  }
+
+  // ---- syntax highlighting (tiny, dependency-free) ----
+  var KW = {
+    c: 'if else for while do switch case break continue return goto sizeof typedef struct union enum static const volatile extern void int long short char float double unsigned signed',
+    cs: 'abstract as base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern false finally fixed float for foreach goto if implicit in int interface internal is lock long namespace new null object operator out override params private protected public readonly ref return sbyte sealed short sizeof static string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using var virtual void volatile while async await get set value yield',
+    java: 'abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new null package private protected public return short static strictfp super switch synchronized this throw throws transient true false try var void volatile while',
+    js: 'async await break case catch class const continue debugger default delete do else export extends false finally for from function if import in instanceof let new null of return static super switch this throw true try typeof undefined var void while with yield interface type enum implements private public protected readonly',
+    py: 'and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield',
+    sql: 'select from where insert into values update set delete create alter drop table index view join left right inner outer on group by order having union all distinct as and or not null is in like between exists case when then else end declare begin commit rollback exec execute procedure function return if while',
+    docker: 'FROM RUN CMD LABEL EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR ARG ONBUILD STOPSIGNAL HEALTHCHECK SHELL AS',
+    xml: ''
+  };
+  var KWSET = {};
+  Object.keys(KW).forEach(function (k) { KWSET[k] = {}; KW[k].split(' ').forEach(function (w) { if (w) KWSET[k][k === 'sql' ? w.toLowerCase() : w] = 1; }); });
+  var EXT = {cs: 'cs', java: 'java', js: 'js', jsx: 'js', mjs: 'js', cjs: 'js', ts: 'js', tsx: 'js', vue: 'js', py: 'py', sql: 'sql', esql: 'sql', xml: 'xml', html: 'xml', config: 'xml', csproj: 'xml', c: 'c', cpp: 'c', h: 'c', go: 'c', php: 'c', json: 'js', yml: 'py', yaml: 'py'};
+  function langOf(file) {
+    var f = String(file || '').split('/').pop().toLowerCase();
+    if (f === 'dockerfile' || f.indexOf('dockerfile') === 0) return 'docker';
+    var e = f.indexOf('.') >= 0 ? f.split('.').pop() : '';
+    return EXT[e] || 'c';
+  }
+  function buildRe(lang) {
+    var com = (lang === 'py' || lang === 'docker') ? '#.*' : (lang === 'sql' ? '--.*|\\/\\*.*?(?:\\*\\/|$)' : (lang === 'xml' ? '<!--.*?(?:-->|$)' : '\\/\\/.*|\\/\\*.*?(?:\\*\\/|$)'));
+    var str = '@?"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'' + (lang === 'js' ? '|`(?:\\\\.|[^`\\\\])*`' : '');
+    return new RegExp('(' + com + ')|(' + str + ')|(\\b\\d[\\d_]*(?:\\.\\d+)?(?:[xX][0-9a-fA-F]+)?[fFdDlLmMuU]*\\b)|([A-Za-z_$][\\w$]*)', 'g');
+  }
+  var RE_CACHE = {};
+  function hlLine(s, lang, st) {
+    var prefix = '';
+    if (st.blk) {
+      var e = s.indexOf('*/');
+      if (e < 0) return '<span class="tk-c">' + esc(s) + '</span>';
+      prefix = '<span class="tk-c">' + esc(s.slice(0, e + 2)) + '</span>';
+      s = s.slice(e + 2); st.blk = false;
+    }
+    var re = RE_CACHE[lang] || (RE_CACHE[lang] = buildRe(lang));
+    re.lastIndex = 0;
+    var out = prefix, last = 0, m, kws = KWSET[lang] || {};
+    while ((m = re.exec(s)) !== null) {
+      if (m.index > last) out += esc(s.slice(last, m.index));
+      var t = m[0];
+      if (m[1]) {
+        out += '<span class="tk-c">' + esc(t) + '</span>';
+        if (t.indexOf('/*') === 0 && t.indexOf('*/', 2) < 0) st.blk = true;
+      } else if (m[2]) out += '<span class="tk-s">' + esc(t) + '</span>';
+      else if (m[3]) out += '<span class="tk-n">' + esc(t) + '</span>';
+      else {
+        var key = lang === 'sql' ? t.toLowerCase() : t;
+        var after = s.charAt(re.lastIndex);
+        if (kws[key]) out += '<span class="tk-k">' + esc(t) + '</span>';
+        else if (after === '(') out += '<span class="tk-f">' + esc(t) + '</span>';
+        else if (/^[A-Z][a-z]/.test(t)) out += '<span class="tk-t">' + esc(t) + '</span>';
+        else out += esc(t);
+      }
+      last = re.lastIndex;
+      if (m[0].length === 0) re.lastIndex++;
+    }
+    return out + esc(s.slice(last));
+  }
+  function codeHtml(p) {
+    var sn = p.snippet;
+    if (!sn || !sn.lines || !sn.lines.length) return '<div class="empty">No code snippet was captured for this finding.</div>';
+    var lang = langOf(p.file), st = {blk: false};
+    var rows = sn.lines.map(function (l) {
+      return '<div class="cl' + (l.hit ? ' hit' : '') + '"><span class="n">' + (l.n != null ? l.n : '') + '</span><span class="t">' + (l.t === '' ? ' ' : hlLine(l.t, lang, st)) + '</span></div>';
+    }).join('');
+    return '<div class="code"><div class="code-top"><span>' + esc(p.file || 'snippet') + (p.line ? ' &middot; line ' + p.line : '') + '</span><button data-copy="code">Copy code</button></div><div class="code-scroll">' + rows + '</div></div>';
+  }
+
+  // ---- details drawer ----
+  function srcTag(src) {
+    var map = {ai: ['AI written', 'src-ai'], kb: ['Built-in knowledge base', 'src-kb'], scanner: ['Scanner', 'src-scanner'], manual: ['Added manually', 'src-manual'], generic: ['Generic guidance', 'src-generic']};
+    var m = map[src]; return m ? '<span class="src ' + m[1] + '">' + m[0] + '</span>' : '';
+  }
+  function section(title, bodyHtml, src) { return '<div class="sec"><h4>' + title + ' ' + srcTag(src) + '</h4>' + bodyHtml + '</div>'; }
+  function aiHtml(p) {
+    var a = p.ai || {};
+    var vcls = {TRUE_POSITIVE: 'background:#fee2e2;color:#991b1b', FALSE_POSITIVE: 'background:#d1fae5;color:#065f46', NEEDS_REVIEW: 'background:#fef3c7;color:#92400e', NOT_REVIEWED: 'background:#f3f4f6;color:#374151'};
+    var v = a.verdict || 'NOT_REVIEWED';
+    var h = '<div class="score-row"><span class="chip" style="' + (vcls[v] || vcls.NOT_REVIEWED) + '">' + esc(VERDICT_LABEL[v] || v) + '</span>';
+    if (a.conf_pct != null) h += '<span><span class="meter"><i style="width:' + a.conf_pct + '%"></i></span><b>' + Math.round(a.conf_pct) + '%</b> confidence</span>';
+    else if (a.conf_label) h += '<span><b>' + esc(a.conf_label) + '</b> confidence</span>';
+    if (a.model) h += '<span class="small">model: ' + esc(a.model) + '</span>';
+    h += '</div>';
+    if (a.skipped) h += '<div class="small" style="margin-top:8px">' + esc(a.skip_reason || 'The AI did not review this finding.') + '</div>';
+    else if (a.reason) h += '<div class="txt" style="margin-top:8px">' + esc(a.reason) + '</div>';
+    if (!a.skipped && a.evidence) h += '<div class="small" style="margin-top:10px"><b>Lines the AI quoted as evidence</b> (each one was checked against the real code)</div><pre class="pre-plain" style="background:#0f172a;color:#e2e8f0;border-radius:8px;margin:4px 0 0;font-size:.78rem">' + esc(a.evidence) + '</pre>';
+    if (a.status) h += '<div class="small" style="margin-top:8px">Review: ' + esc(a.status === 'CONFIRMED' ? 'two independent passes agreed' : a.status === 'DISAGREED' ? 'the two passes disagreed' : a.status.toLowerCase()) + '</div>';
+    return '<div class="box ai">' + h + '</div>';
+  }
+  function scoreHtml(p) {
+    var h = '<div class="box">';
+    if (p.cvss) {
+      h += '<div class="score-row"><span class="score-big cv-' + esc(p.cvss.severity) + '">' + p.cvss.score.toFixed(1) + '</span><div><b>CVSS v3.1 &middot; ' + esc(p.cvss.severity) + '</b>' +
+           '<div class="small">' + (p.cvss.source === 'estimated' ? 'Estimated: typical worst-case score for this weakness class, not measured on your system. Your real score depends on your environment.' : 'Reported by the scanner / AI.') + '</div></div></div>' +
+           '<div class="vec" style="margin-top:8px">' + esc(p.cvss.vector) + ' &middot; <a href="' + esc(p.cvss.url) + '" target="_blank" rel="noopener noreferrer">open calculator</a></div>';
+    } else h += '<div class="small">No CVSS score available for this finding.</div>';
+    h += '<dl class="kv" style="margin-top:10px">';
+    h += '<dt>Scanner severity</dt><dd><span class="badge sev-' + esc(p.sev) + '">' + esc(p.sev) + '</span>' + (p.scanner_conf ? ' <span class="small">confidence ' + esc(p.scanner_conf) + '</span>' : '') + '</dd>';
+    if (p.cwe.length) h += '<dt>CWE</dt><dd>' + p.cwe.map(function (c) { return '<a class="chip" href="' + esc(c.url) + '" target="_blank" rel="noopener noreferrer">' + esc(c.label) + ' &#8599;</a>' + (c.inferred ? ' <span class="small">(inferred from the rule name)</span>' : ''); }).join(' ') + '</dd>';
+    if (p.owasp) h += '<dt>OWASP Top 10</dt><dd>' + (p.owasp.url ? '<a class="chip" href="' + esc(p.owasp.url) + '" target="_blank" rel="noopener noreferrer">' + esc(p.owasp.label) + ' &#8599;</a>' : esc(p.owasp.label)) + (p.owasp.inferred ? ' <span class="small">(mapped from CWE)</span>' : '') + '</dd>';
+    (p.refs || []).filter(function (r) { return r.kind === 'cve'; }).forEach(function (r) { h += '<dt>CVE</dt><dd><a class="chip" href="' + esc(r.url) + '" target="_blank" rel="noopener noreferrer">' + esc(r.label) + ' &#8599;</a></dd>'; });
+    return h + '</dl></div>';
+  }
+  function drawerHtml(p) {
+    var h = '';
+    var where = '<div class="where"><span>&#128205;</span><code>' + esc(p.file || 'unknown file') + '</code>' +
+      (p.line ? '<span><b>line ' + p.line + '</b>' + (p.column ? ', col ' + p.column : '') + '</span>' : '') +
+      '<span class="chip">' + esc(p.tool) + '</span><span class="chip">' + esc(p.rule_id) + '</span></div>';
+    h += section('Where is the issue', where + codeHtml(p), '');
+    if (p.found) h += section('What the scanner found', '<div class="box"><div class="txt">' + esc(p.found) + '</div></div>', 'scanner');
+    if (p.about) h += section('Description', '<div class="txt">' + esc(p.about) + '</div>', p.about_src);
+    if (p.impact) h += section('Impact (risk)', '<div class="box risk"><div class="txt">' + esc(p.impact) + '</div></div>', p.impact_src);
+    if (p.fix) h += section('Solution (how to fix)', '<div class="box fix"><div class="txt">' + esc(p.fix) + '</div></div>', p.fix_src);
+    h += section('AI analysis', aiHtml(p), '');
+    h += section('Risk score &amp; references', scoreHtml(p), '');
+    if (p.dups && p.dups.count > 1 && p.dups.locations && p.dups.locations.length) {
+      h += section('Also found in ' + p.dups.count + ' places', '<ul class="dup-list">' + p.dups.locations.map(function (l) { return '<li><code>' + esc(l.path) + '</code> : line ' + esc(l.line) + '</li>'; }).join('') + '</ul>', '');
+    }
+    return h;
+  }
+  function openDrawer(fid) {
+    var p = allFindings().filter(function (x) { return x.id === fid; })[0];
+    if (!p) return;
+    openId = fid;
+    $('dr-sev').innerHTML = '<span class="badge sev-' + esc(p.sev) + '">' + esc(p.sev) + '</span>' + (p.manual ? ' <span class="chip man">manual</span>' : '') + (isHidden(p) ? ' <span class="chip">hidden</span>' : '');
+    $('dr-title').textContent = p.name;
+    $('dr-sub').textContent = p.id + (p.first_seen ? '  ·  first seen ' + String(p.first_seen).slice(0, 10) : '');
+    $('dr-body').innerHTML = drawerHtml(p);
+    $('dr-body').scrollTop = 0;
+    var hit = $('dr-body').querySelector('.cl.hit');
+    if (hit && hit.scrollIntoView) { var sc = $('dr-body').querySelector('.code-scroll'); if (sc) sc.scrollTop = Math.max(0, hit.offsetTop - 80); }
+    $('dr-foot').innerHTML = '<span class="small">Verdict:</span> ' + verdictSelect(p) +
+      '<button class="btn-sm" data-act="hide" data-fid="' + esc(p.id) + '">' + (isHidden(p) ? 'Restore' : 'Hide from report') + '</button>' +
+      (editMode ? '' : '<span class="small">Turn on <b>Edit Mode</b> to change the verdict.</span>');
+    $('drawer').classList.add('show'); $('drawer-backdrop').classList.add('show');
+    $('drawer').setAttribute('aria-hidden', 'false');
+  }
+  function closeDrawer() {
+    openId = null;
+    $('drawer').classList.remove('show'); $('drawer-backdrop').classList.remove('show');
+    $('drawer').setAttribute('aria-hidden', 'true');
+  }
+  function step(d) {
+    if (!openId) return;
+    var i = shownIds.indexOf(openId);
+    if (i < 0) return;
+    var n = shownIds[i + d];
+    if (n) openDrawer(n);
+  }
+
+  // ---- exports ----
+  function download(name, text, type) {
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], {type: type}));
+    a.download = name; document.body.appendChild(a); a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+  }
+  function cweString(p) { return p.cwe.map(function (c) { return c.label; }).join('; ') || 'Unknown'; }
+  function portalRecord(p) {
+    var desc = [p.found, p.about].filter(function (x) { return x; });
+    if (desc.length === 2 && desc[0] === desc[1]) desc = [desc[0]];
+    var snip = p.snippet || {lines: [], plain: ''};
+    var hitLine = snip.lines.filter(function (l) { return l.hit; })[0];
+    return {
+      finding_id: p.id, stable_id: p.stable_id, vulnerability_name: p.name, title: p.name, severity: p.sev,
+      file: p.file, line: p.line, column: p.column, language: p.lang, engine: p.tool, rule_id: p.rule_id,
+      cwe: cweString(p), owasp: p.owasp ? p.owasp.label : 'Unknown',
+      cvss_score: p.cvss ? p.cvss.score : null, cvss_severity: p.cvss ? p.cvss.severity : null,
+      cvss_vector: p.cvss ? p.cvss.vector : null, cvss_source: p.cvss ? p.cvss.source : null,
+      scanner_confidence: p.scanner_conf, description: desc.join('\n\n'), impact: p.impact, remediation: p.fix,
+      code_snippet: snip.plain, issue_line: p.line, issue_code: hitLine ? hitLine.t : '',
+      snippet_start_line: snip.start || null,
+      ai_verdict: (p.ai && p.ai.verdict) || 'NOT_REVIEWED',
+      ai_confidence: p.ai && p.ai.conf_pct != null ? Math.round(p.ai.conf_pct) / 100 : (p.ai && p.ai.conf_label) || null,
+      ai_reason: p.ai && !p.ai.skipped ? p.ai.reason : '', ai_model: (p.ai && p.ai.model) || '',
+      triage_verdict: effVerdict(p),
+      references: (p.refs || []).map(function (r) { return r.url; }),
+      duplicates: (p.dups && p.dups.locations) || [], first_seen: p.first_seen || null
+    };
+  }
+  function exportPortal() {
+    var list = allFindings().filter(function (p) { return !isHidden(p) && effVerdict(p) !== 'FALSE_POSITIVE'; });
+    var excluded = allFindings().length - list.length;
+    var data = {
+      schema: 'appsec-dashboard/1', project: META.project, project_path: META.project_path, scan_id: META.scan_id,
+      generated_at: META.generated_at, exported_at: new Date().toISOString(),
+      scanner: {models: META.model, files_scanned: META.files_scanned},
+      note: excluded + ' finding(s) left out (hidden or marked FALSE_POSITIVE in the report)',
+      findings: list.map(portalRecord)
+    };
+    download('dashboard_upload_' + (META.scan_id || 'report') + '.json', JSON.stringify(data, null, 2), 'application/json');
+  }
+  function exportCsv() {
+    var rows = [['Finding ID', 'Severity', 'Verdict', 'Vulnerability', 'File', 'Line', 'Rule', 'CWE', 'CVSS', 'AI Confidence', 'Description']];
+    currentList().forEach(function (p) {
+      rows.push([p.id, p.sev, effVerdict(p), p.name, p.file, p.line, p.rule_id, cweString(p), p.cvss ? p.cvss.score : '',
+        p.ai && p.ai.conf_pct != null ? Math.round(p.ai.conf_pct) + '%' : (p.ai && p.ai.conf_label) || '', (p.found || p.about || '').replace(/\s+/g, ' ')]);
+    });
+    var csv = rows.map(function (r) { return r.map(function (c) {
+      var s = String(c == null ? '' : c);
+      if (/^[=+\-@]/.test(s)) s = "'" + s;
+      return '"' + s.replace(/"/g, '""') + '"';
+    }).join(','); }).join('\n');
+    download('findings_edited.csv', csv, 'text/csv');
+  }
+
+  // ---- events ----
+  function applyFilterFromCard(card) {
+    var fk = card.getAttribute('data-fk'), fv = card.getAttribute('data-fv');
+    if (!fk) return;
+    var sel = $(fk === 'sev' ? 'filter-sev' : 'filter-verdict');
+    sel.value = sel.value === fv ? '' : fv;
+    render();
+  }
+  document.addEventListener('click', function (e) {
+    var t = e.target;
+    if (t.closest('[data-stop]')) return;
+    var copy = t.closest('[data-copy]');
+    if (copy) {
+      var p = allFindings().filter(function (x) { return x.id === openId; })[0];
+      if (p) {
+        var txt = p.snippet.plain, done = function () { copy.textContent = 'Copied'; setTimeout(function () { copy.textContent = 'Copy code'; }, 1200); };
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done, done);
+        else { var ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch (x) {} ta.remove(); done(); }
+      }
+      return;
+    }
+    var act = t.closest('[data-act]');
+    if (act) {
+      var fid = act.getAttribute('data-fid'), a = act.getAttribute('data-act');
+      if (a === 'view') openDrawer(fid);
+      if (a === 'hide') {
+        if (deletedIds.has(fid)) deletedIds['delete'](fid); else deletedIds.add(fid);
+        save(DELETED_KEY, Array.from(deletedIds)); render();
+        if (openId) openDrawer(openId);
+      }
+      return;
+    }
+    var card = t.closest('.stat-card'); if (card) { applyFilterFromCard(card); return; }
+    var lg = t.closest('#legend button'); if (lg) { var s = $('filter-sev'); s.value = s.value === lg.getAttribute('data-sev') ? '' : lg.getAttribute('data-sev'); render(); return; }
+    var bar = t.closest('.bar-row'); if (bar) { var sb = $('search-box'); sb.value = sb.value === bar.getAttribute('data-q') ? '' : bar.getAttribute('data-q'); render(); return; }
+    if (t.closest('select, input, a, button')) return;
+    var row = t.closest('tr.frow'); if (row) openDrawer(row.getAttribute('data-fid'));
+  });
+  document.addEventListener('change', function (e) {
+    var sel = e.target.closest ? e.target.closest('.verdict-select') : null;
+    if (!sel) return;
+    userVerdicts[sel.getAttribute('data-fid')] = sel.value; save(VERDICT_KEY, userVerdicts);
+    render(); if (openId) openDrawer(openId);
+  });
+  ['filter-sev', 'filter-verdict', 'sort-by'].forEach(function (id) { $(id).addEventListener('change', render); });
+  $('search-box').addEventListener('input', render);
+  $('show-hidden').addEventListener('change', function (e) { showHidden = e.target.checked; render(); });
+  $('drawer-backdrop').addEventListener('click', closeDrawer);
+  $('dr-close').addEventListener('click', closeDrawer);
+  $('dr-prev').addEventListener('click', function () { step(-1); });
+  $('dr-next').addEventListener('click', function () { step(1); });
+  document.addEventListener('keydown', function (e) {
+    var tag = (e.target.tagName || '').toLowerCase();
+    if (e.key === 'Escape') { if ($('modal-backdrop').classList.contains('show')) $('modal-backdrop').classList.remove('show'); else closeDrawer(); }
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (e.key === 'ArrowRight') step(1);
+    if (e.key === 'ArrowLeft') step(-1);
+  });
+  $('btn-edit-toggle').addEventListener('click', function (e) {
+    editMode = !editMode;
+    e.target.textContent = editMode ? '✏️ Edit Mode: ON' : '✏️ Edit Mode: OFF';
+    e.target.style.background = editMode ? '#059669' : ''; e.target.style.borderColor = editMode ? '#059669' : '';
+    render(); if (openId) openDrawer(openId);
+  });
+  $('btn-pdf').addEventListener('click', function () { window.print(); });
+  $('btn-csv').addEventListener('click', exportCsv);
+  $('btn-portal').addEventListener('click', exportPortal);
+  $('btn-json').addEventListener('click', function () {
+    download('report_edits.json', JSON.stringify({verdicts: userVerdicts, deleted: Array.from(deletedIds), manual_findings: manualFindings, exported_at: new Date().toISOString()}, null, 2), 'application/json');
+  });
+  $('btn-reset').addEventListener('click', function () {
+    if (!confirm('Reset verdicts, hidden findings and manual findings?')) return;
+    userVerdicts = {}; deletedIds.clear(); manualFindings = [];
+    save(VERDICT_KEY, userVerdicts); save(DELETED_KEY, []); save(MANUAL_KEY, []);
+    closeDrawer(); render();
+  });
+
+  // ---- manual finding modal ----
+  var modal = $('modal-backdrop');
+  $('btn-add-manual').addEventListener('click', function () {
+    ['m-title', 'm-file', 'm-line', 'm-rule', 'm-description', 'm-impact', 'm-remediation', 'm-evidence', 'm-cwe', 'm-owasp'].forEach(function (id) { $(id).value = ''; });
+    $('m-severity').value = 'HIGH'; $('m-verdict').value = 'TRUE_POSITIVE';
+    modal.classList.add('show');
+  });
+  $('btn-modal-cancel').addEventListener('click', function () { modal.classList.remove('show'); });
+  modal.addEventListener('click', function (e) { if (e.target === modal) modal.classList.remove('show'); });
+  $('btn-modal-save').addEventListener('click', function () {
+    var title = $('m-title').value.trim();
+    if (!title) { alert('Vulnerability Name required'); return; }
+    manualFindings.push({
+      finding_id: 'MANUAL-' + Date.now().toString(36).toUpperCase(), severity: $('m-severity').value, verdict: $('m-verdict').value, title: title,
+      file: $('m-file').value.trim(), line: $('m-line').value.trim(), rule_id: $('m-rule').value.trim() || 'manual.finding',
+      description: $('m-description').value.trim(), impact: $('m-impact').value.trim(), remediation: $('m-remediation').value.trim(),
+      evidence: $('m-evidence').value, cwe: $('m-cwe').value.trim(), owasp: $('m-owasp').value.trim(), created_at: new Date().toISOString()
+    });
+    save(MANUAL_KEY, manualFindings); modal.classList.remove('show'); render();
+  });
+
+  // ---- header ----
+  (function header() {
+    var parts = [];
+    function add(k, v) { if (v) parts.push('<span>' + k + ' <b>' + esc(v) + '</b></span>'); }
+    add('Project', META.project); add('Scan', META.scan_id); add('Scanned', META.scan_time); add('Files', META.files_scanned);
+    var D = META.delta || {};
+    if (D.new != null && (D.new || D.persisting || D.potentially_fixed || D.resolved))
+      parts.push('<span>Since last scan <b>' + D.new + ' new</b> &middot; <b>' + ((D.potentially_fixed || 0) + (D.resolved || 0)) + ' fixed</b> &middot; ' + (D.persisting || 0) + ' still open</span>');
+    if (META.sca_link) parts.push('<span><a href="' + esc(META.sca_link) + '">Dependency (SCA) report &rarr;</a></span>');
+    $('meta').innerHTML = parts.join('');
+    if (META.banner) { $('ai-banner').textContent = META.banner; $('ai-banner').classList.add('show'); }
+  })();
+
+  render();
+})();
+</script>
 </body>
-</html>"""
+</html>
+"""

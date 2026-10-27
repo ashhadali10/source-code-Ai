@@ -1,0 +1,475 @@
+# =============================================================================
+# Vue custom Semgrep rules (templates + <script>; see notes inside)
+#
+# How the metadata block is consumed by semgrep_engine.py
+#   metadata.name        -> "vulnerability_name"  (clean title shown in the report)
+#   metadata.cwe         -> "cwe"                 (string or list)
+#   metadata.owasp       -> "owasp"               (string or list)
+#   metadata.confidence  -> "confidence"          (HIGH / MEDIUM / LOW)
+#   metadata.language    -> "language"
+#   severity ERROR | WARNING | INFO  ->  HIGH | MEDIUM | LOW
+#       (metadata.severity, if you add one, overrides this mapping)
+#   message              -> "message"             (what is wrong + how to fix it)
+# =============================================================================
+rules:
+  # ==========================================================================
+  # HOW THESE RULES RUN
+  #   * Semgrep removed native Vue parsing in v1.93, so `languages: [vue]` never matches.
+  #   * <template> rules below use `languages: [generic]` and scan the .vue text directly.
+  #   * <script> rules use javascript/typescript. semgrep_engine.py extracts every <script> /
+  #     <script setup> block of a .vue file into a temporary .js/.ts file (line numbers are
+  #     preserved) so these rules - and all rules in rules/javascript/custom.yml - apply to it.
+  # ==========================================================================
+
+  # ==========================================================================
+  # <template> RULES  (generic text matching on *.vue)
+  # ==========================================================================
+  - id: vue-template-v-html-unsanitized
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      v-html renders its value as raw HTML and bypasses Vue's escaping. If any part of the value
+      comes from a user, an API response or the URL, this is Cross-Site Scripting. Prefer {{ }}
+      text interpolation, or sanitise first: v-html="sanitize(value)" using DOMPurify.
+    metadata:
+      name: "Cross-Site Scripting (v-html)"
+      category: security
+      language: vue
+      confidence: MEDIUM
+      cwe: "CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"
+      owasp: "A03:2021 - Injection"
+    paths:
+      include:
+        - "*.vue"
+    patterns:
+      - pattern-regex: (?<![\w-])v-html\s*=\s*(?:"[^"]+"|'[^']+')
+      - pattern-not-regex: (?<![\w-])v-html\s*=\s*(?:"[^"]*(?i:sanitize|purify|escape|xss)[^"]*"|'[^']*(?i:sanitize|purify|escape|xss)[^']*')
+
+  - id: vue-template-dynamic-html-attribute
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      A dynamic value is bound to innerHTML / outerHTML / srcdoc. This parses the value as HTML and
+      is Cross-Site Scripting when the data is untrusted. Bind text instead, or sanitise with
+      DOMPurify.
+    metadata:
+      name: "Cross-Site Scripting (Dynamic HTML Binding)"
+      category: security
+      language: vue
+      confidence: MEDIUM
+      cwe: "CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"
+      owasp: "A03:2021 - Injection"
+    paths:
+      include:
+        - "*.vue"
+    pattern-regex: (?:v-bind)?:(?:inner-?html|outer-?html|srcdoc)(?:\.prop)?\s*=\s*(?:"[^"]+"|'[^']+')
+
+  - id: vue-template-route-value-in-url-attribute
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      A URL attribute (href/src/action) is bound directly to a route parameter or query value. An
+      attacker can supply "javascript:..." or an external URL. Validate the scheme (http/https only)
+      and the host against an allow-list before binding it.
+    metadata:
+      name: "Cross-Site Scripting (Unvalidated URL Binding)"
+      category: security
+      language: vue
+      confidence: MEDIUM
+      cwe: "CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"
+      owasp: "A03:2021 - Injection"
+    paths:
+      include:
+        - "*.vue"
+    pattern-regex: (?:v-bind)?:(?:href|src|action|formaction|xlink:href)\s*=\s*(?:"[^"]*\$route\.(?:query|params|hash|fullPath)[^"]*"|'[^']*\$route\.(?:query|params|hash|fullPath)[^']*')
+
+  - id: vue-template-v-html-with-route-or-input
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      v-html is bound directly to route data or an event value. This is exploitable Cross-Site
+      Scripting. Use text interpolation instead.
+    metadata:
+      name: "Cross-Site Scripting (v-html With URL Data)"
+      category: security
+      language: vue
+      confidence: HIGH
+      cwe: "CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"
+      owasp: "A03:2021 - Injection"
+    paths:
+      include:
+        - "*.vue"
+    pattern-regex: (?<![\w-])v-html\s*=\s*(?:"[^"]*(?:\$route\.(?:query|params|hash|fullPath)|\$event)[^"]*"|'[^']*(?:\$route\.(?:query|params|hash|fullPath)|\$event)[^']*')
+
+  - id: vue-template-hardcoded-secret
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      A password / token / API key is written as a literal in the template (attribute or prop). It
+      is shipped to every visitor's browser. Fetch secrets on the server side; never embed them in
+      front-end code.
+    metadata:
+      name: "Hardcoded Credentials"
+      category: security
+      language: vue
+      confidence: MEDIUM
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+    paths:
+      include:
+        - "*.vue"
+    pattern-regex: (?i)(?<![\w-])(?:api-?key|secret|access-?token|auth-?token|client-?secret|password)\s*=\s*"[A-Za-z0-9_\-+/=]{12,}"
+
+  # ==========================================================================
+  # <script> RULES  (run on the extracted script of each .vue file)
+  # ==========================================================================
+  - id: vue-xss-route-data-to-unsafe-sink
+    languages: [javascript, typescript]
+    mode: taint
+    severity: ERROR
+    message: >-
+      DOM-based XSS in a Vue component: data from the route (query/params/hash) or the URL flows
+      into an HTML sink (innerHTML, domProps, render-function innerHTML, runtime template
+      compilation). Render it as text, or sanitise with DOMPurify.sanitize() first.
+    metadata:
+      name: "DOM-Based Cross-Site Scripting (Vue)"
+      category: security
+      language: vue
+      confidence: HIGH
+      cwe: "CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"
+      owasp: "A03:2021 - Injection"
+    pattern-sources:
+      - pattern: this.$route.query
+      - pattern: this.$route.params
+      - pattern: this.$route.hash
+      - pattern: this.$route.fullPath
+      - pattern: this.$router.currentRoute.query
+      - pattern: this.$router.currentRoute.value.query
+      - pattern: this.$router.currentRoute.value.params
+      - pattern: route.query
+      - pattern: route.params
+      - pattern: route.hash
+      - pattern: route.fullPath
+      - patterns:
+          - pattern-either:
+              - pattern: $ROUTE.query
+              - pattern: $ROUTE.params
+          - metavariable-regex:
+              metavariable: $ROUTE
+              regex: ^(\$route|route|currentRoute|useRoute\(\)|router\.currentRoute\.value)$
+      - patterns:
+          - pattern-either:
+              - pattern-inside: $R.beforeEach(($TO, ...) => {...})
+              - pattern-inside: $R.beforeEach(async ($TO, ...) => {...})
+              - pattern-inside: $R.beforeEach(function ($TO, ...) {...})
+              - pattern-inside: $R.beforeResolve(($TO, ...) => {...})
+          - pattern-either:
+              - pattern: $TO.query
+              - pattern: $TO.params
+              - pattern: $TO.hash
+              - pattern: $TO.fullPath
+      - pattern: location.search
+      - pattern: location.hash
+      - pattern: location.href
+      - pattern: location.pathname
+      - pattern: window.location.search
+      - pattern: window.location.hash
+      - pattern: window.location.href
+      - pattern: window.location.pathname
+      - pattern: document.URL
+      - pattern: document.documentURI
+      - pattern: document.referrer
+      - pattern: document.location.search
+      - pattern: document.location.hash
+      - pattern: window.name
+      - patterns:
+          - pattern-either:
+              - pattern-inside: window.addEventListener("message", function ($E) {...})
+              - pattern-inside: window.addEventListener("message", ($E) => {...})
+              - pattern-inside: window.addEventListener("message", async ($E) => {...})
+              - pattern-inside: addEventListener("message", ($E) => {...})
+              - pattern-inside: addEventListener("message", function ($E) {...})
+          - pattern: $E.data
+    pattern-sinks:
+      - patterns:
+          - pattern: $EL.innerHTML = $X
+          - focus-metavariable: $X
+      - patterns:
+          - pattern: $EL.outerHTML = $X
+          - focus-metavariable: $X
+      - patterns:
+          - pattern: $EL.insertAdjacentHTML($P, $X)
+          - focus-metavariable: $X
+      - patterns:
+          - pattern: 'innerHTML: $X'
+          - focus-metavariable: $X
+      - patterns:
+          - pattern: 'template: $X'
+          - focus-metavariable: $X
+      - patterns:
+          - pattern: 'srcdoc: $X'
+          - focus-metavariable: $X
+      - patterns:
+          - pattern: Vue.compile($X)
+          - focus-metavariable: $X
+      - patterns:
+          - pattern: compile($X)
+          - focus-metavariable: $X
+      - pattern: document.write(...)
+      - pattern: eval(...)
+      - pattern: new Function(...)
+    pattern-sanitizers:
+      - pattern: parseInt(...)
+      - pattern: parseFloat(...)
+      - pattern: Number(...)
+      - pattern: Boolean(...)
+      - pattern: Math.floor(...)
+      - pattern: Math.min(...)
+      - pattern: Math.max(...)
+      - pattern: DOMPurify.sanitize(...)
+      - pattern: $DP.sanitize(...)
+      - pattern: sanitizeHtml(...)
+      - pattern: escapeHtml(...)
+      - pattern: _.escape(...)
+      - pattern: validator.escape(...)
+      - pattern: xss(...)
+      - pattern: he.encode(...)
+      - pattern: encodeURIComponent(...)
+
+  - id: vue-open-redirect-route-data
+    languages: [javascript, typescript]
+    mode: taint
+    severity: WARNING
+    message: >-
+      Open Redirect in a Vue component: a route query/param (for example ?redirect= or ?next=)
+      decides where the browser navigates. Attackers use this for phishing. Only follow relative
+      paths that start with a single "/" or hosts in an allow-list. (router.push() with a string
+      stays inside the app; window.location / window.open do not.)
+    metadata:
+      name: "Open Redirect (Vue)"
+      category: security
+      language: vue
+      confidence: HIGH
+      cwe: "CWE-601: URL Redirection to Untrusted Site ('Open Redirect')"
+      owasp: "A01:2021 - Broken Access Control"
+    pattern-sources:
+      - pattern: this.$route.query
+      - pattern: this.$route.params
+      - pattern: this.$route.hash
+      - pattern: this.$route.fullPath
+      - pattern: this.$router.currentRoute.query
+      - pattern: this.$router.currentRoute.value.query
+      - pattern: this.$router.currentRoute.value.params
+      - pattern: route.query
+      - pattern: route.params
+      - pattern: route.hash
+      - pattern: route.fullPath
+      - patterns:
+          - pattern-either:
+              - pattern: $ROUTE.query
+              - pattern: $ROUTE.params
+          - metavariable-regex:
+              metavariable: $ROUTE
+              regex: ^(\$route|route|currentRoute|useRoute\(\)|router\.currentRoute\.value)$
+      - patterns:
+          - pattern-either:
+              - pattern-inside: $R.beforeEach(($TO, ...) => {...})
+              - pattern-inside: $R.beforeEach(async ($TO, ...) => {...})
+              - pattern-inside: $R.beforeEach(function ($TO, ...) {...})
+              - pattern-inside: $R.beforeResolve(($TO, ...) => {...})
+          - pattern-either:
+              - pattern: $TO.query
+              - pattern: $TO.params
+              - pattern: $TO.hash
+              - pattern: $TO.fullPath
+    pattern-sinks:
+      - patterns:
+          - pattern: window.location.href = $U
+          - focus-metavariable: $U
+      - patterns:
+          - pattern: window.location = $U
+          - focus-metavariable: $U
+      - patterns:
+          - pattern: location.href = $U
+          - focus-metavariable: $U
+      - pattern: window.location.assign(...)
+      - pattern: window.location.replace(...)
+      - pattern: location.assign(...)
+      - pattern: location.replace(...)
+      - pattern: window.open(...)
+    pattern-sanitizers:
+      - pattern: encodeURIComponent(...)
+      - pattern: isSafeRedirect(...)
+      - pattern: isRelativeUrl(...)
+
+  - id: vue-idor-route-id-sent-to-api-write
+    languages: [javascript, typescript]
+    mode: taint
+    severity: WARNING
+    message: >-
+      Possible Insecure Direct Object Reference (IDOR): an object ID taken from the URL (route
+      param/query) is sent to the API in a state-changing request. The front end cannot enforce
+      access control, so confirm the API checks that the signed-in user may change this object
+      (ownership / role check on the server), and never trust IDs supplied by the client.
+    metadata:
+      name: "Insecure Direct Object Reference (IDOR)"
+      category: security
+      language: vue
+      confidence: LOW
+      cwe: "CWE-639: Authorization Bypass Through User-Controlled Key"
+      owasp: "A01:2021 - Broken Access Control"
+    pattern-sources:
+      - pattern: this.$route.query
+      - pattern: this.$route.params
+      - pattern: this.$route.hash
+      - pattern: this.$route.fullPath
+      - pattern: this.$router.currentRoute.query
+      - pattern: this.$router.currentRoute.value.query
+      - pattern: this.$router.currentRoute.value.params
+      - pattern: route.query
+      - pattern: route.params
+      - pattern: route.hash
+      - pattern: route.fullPath
+      - patterns:
+          - pattern-either:
+              - pattern: $ROUTE.query
+              - pattern: $ROUTE.params
+          - metavariable-regex:
+              metavariable: $ROUTE
+              regex: ^(\$route|route|currentRoute|useRoute\(\)|router\.currentRoute\.value)$
+      - patterns:
+          - pattern-either:
+              - pattern-inside: $R.beforeEach(($TO, ...) => {...})
+              - pattern-inside: $R.beforeEach(async ($TO, ...) => {...})
+              - pattern-inside: $R.beforeEach(function ($TO, ...) {...})
+              - pattern-inside: $R.beforeResolve(($TO, ...) => {...})
+          - pattern-either:
+              - pattern: $TO.query
+              - pattern: $TO.params
+              - pattern: $TO.hash
+              - pattern: $TO.fullPath
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $HTTP.$M($URL, ...)
+          - metavariable-regex:
+              metavariable: $HTTP
+              regex: (?i)^(\w+\.)*(axios|\$axios|\$http|http|api|apiclient|client|request|service|instance|\$api)\w*$
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(post|put|patch|delete)$
+          - focus-metavariable: $URL
+      - patterns:
+          - pattern-either:
+              - pattern: $HTTP.$M($URL, $BODY, ...)
+          - metavariable-regex:
+              metavariable: $HTTP
+              regex: (?i)^(\w+\.)*(axios|\$axios|\$http|http|api|apiclient|client|request|service|instance|\$api)\w*$
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(post|put|patch)$
+          - focus-metavariable: $BODY
+
+  - id: vue-idor-route-id-sent-to-api-read
+    languages: [javascript, typescript]
+    mode: taint
+    severity: INFO
+    message: >-
+      Review for IDOR: an object ID taken from the URL (route param/query) is used to fetch data.
+      Make sure the API returns the object only if the signed-in user is allowed to see it; hiding
+      links in the UI is not access control.
+    metadata:
+      name: "Insecure Direct Object Reference (IDOR) - Client-Controlled Object ID"
+      category: security
+      language: vue
+      confidence: LOW
+      cwe: "CWE-639: Authorization Bypass Through User-Controlled Key"
+      owasp: "A01:2021 - Broken Access Control"
+    pattern-sources:
+      - pattern: this.$route.query
+      - pattern: this.$route.params
+      - pattern: this.$route.hash
+      - pattern: this.$route.fullPath
+      - pattern: this.$router.currentRoute.query
+      - pattern: this.$router.currentRoute.value.query
+      - pattern: this.$router.currentRoute.value.params
+      - pattern: route.query
+      - pattern: route.params
+      - pattern: route.hash
+      - pattern: route.fullPath
+      - patterns:
+          - pattern-either:
+              - pattern: $ROUTE.query
+              - pattern: $ROUTE.params
+          - metavariable-regex:
+              metavariable: $ROUTE
+              regex: ^(\$route|route|currentRoute|useRoute\(\)|router\.currentRoute\.value)$
+      - patterns:
+          - pattern-either:
+              - pattern-inside: $R.beforeEach(($TO, ...) => {...})
+              - pattern-inside: $R.beforeEach(async ($TO, ...) => {...})
+              - pattern-inside: $R.beforeEach(function ($TO, ...) {...})
+              - pattern-inside: $R.beforeResolve(($TO, ...) => {...})
+          - pattern-either:
+              - pattern: $TO.query
+              - pattern: $TO.params
+              - pattern: $TO.hash
+              - pattern: $TO.fullPath
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $HTTP.get($URL, ...)
+              - pattern: fetch($URL, ...)
+              - pattern: $fetch($URL, ...)
+          - metavariable-regex:
+              metavariable: $HTTP
+              regex: (?i)^(\w+\.)*(axios|\$axios|\$http|http|api|apiclient|client|request|service|instance|\$api)\w*$
+          - focus-metavariable: $URL
+      - patterns:
+          - pattern: fetch($URL, ...)
+          - focus-metavariable: $URL
+
+  - id: vue-missing-input-validation-form-submit
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      Missing input validation: form data is sent to the API from a submit handler that never runs
+      client-side validation (Vuelidate $touch/$invalid, VeeValidate validate(), Element/Vuetify
+      form.validate(), Zod/Yup parse). Validate before sending, and keep server-side validation
+      too - front-end checks are only a convenience.
+    metadata:
+      name: "Missing Input Validation (Form Submitted Without Validation)"
+      category: security
+      language: vue
+      confidence: LOW
+      cwe: "CWE-20: Improper Input Validation"
+      owasp: "A03:2021 - Injection"
+    patterns:
+      - pattern-either:
+          - pattern: $HTTP.$M($URL, this.$FORM, ...)
+          - pattern: $HTTP.$M($URL, this.$FORM.$SUB, ...)
+          - pattern: $HTTP.$M($URL, $FORM.value, ...)
+          - pattern: '$HTTP.$M($URL, {..., data: this.$FORM, ...})'
+      - metavariable-regex:
+          metavariable: $M
+          regex: ^(post|put|patch)$
+      - metavariable-regex:
+          metavariable: $HTTP
+          regex: (?i)^(\w+\.)*(axios|\$axios|\$http|http|api|apiclient|client|request|service|instance|\$api)\w*$
+      - metavariable-regex:
+          metavariable: $FORM
+          regex: (?i)^.*(form|model|payload|input|values|fields|formdata|user|data).*$
+      - pattern-not-inside:
+          patterns:
+            - pattern-either:
+                - pattern: |
+                    $FN(...) { ... <... $VAL ...>; ... }
+                - pattern: |
+                    function (...) { ... <... $VAL ...>; ... }
+                - pattern: |
+                    (...) => { ... <... $VAL ...>; ... }
+                - pattern: |
+                    async (...) => { ... <... $VAL ...>; ... }
+            - metavariable-regex:
+                metavariable: $VAL
+                regex: (?s)^.*(\.validate\(|\.\$validate\(|\$touch\(|\$invalid|\$error|checkValidity\(|validateForm\(|\.isValid|\.safeParse\(|\.parse\(|\.validateSync\(|\.isValidSync\().*$

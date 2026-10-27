@@ -1,0 +1,514 @@
+rules:
+  # ============================================================
+  # SQL INJECTION
+  # ============================================================
+  - id: csharp-sql-injection-concatenation
+    languages: [csharp]
+    severity: ERROR
+    message: "Possible SQL injection: SQL query uses string concatenation. Use parameterized queries."
+    metadata:
+      category: security
+      cwe: "CWE-89"
+    patterns:
+      - pattern-either:
+          - pattern: new SqlCommand($QUERY + $INPUT, ...)
+          - pattern: new SqlCommand($"...{$INPUT}...", ...)
+          - pattern: $CMD.CommandText = $QUERY + $INPUT
+          - pattern: $CMD.CommandText = $"=~/$INPUT/"
+          - pattern: $CMD.CommandText += $INPUT
+          - pattern: $DB.Database.ExecuteSqlRaw("..." + $INPUT + "...")
+          - pattern: $DB.Database.ExecuteSqlRaw($"...{$INPUT}...")
+          - pattern: $DB.ExecuteSqlRaw("..." + $INPUT + "...")
+
+  - id: csharp-sql-execute-raw
+    languages: [csharp]
+    severity: WARNING
+    message: "Raw SQL execution detected. Verify that user-controlled values are parameterized."
+    metadata:
+      category: security
+      cwe: "CWE-89"
+    pattern-either:
+      - pattern: $DB.Database.ExecuteSqlRaw($QUERY, ...)
+      - pattern: $DB.Database.ExecuteSqlCommand($QUERY, ...)
+      - pattern: $DB.ExecuteSqlRaw($QUERY, ...)
+      - pattern: $DB.ExecuteSqlCommand($QUERY, ...)
+
+  # ============================================================
+  # OS COMMAND INJECTION
+  # ============================================================
+  - id: csharp-process-start-dynamic-input
+    languages: [csharp]
+    severity: ERROR
+    message: "Possible OS command injection. Do not pass untrusted input to process execution."
+    metadata:
+      category: security
+      cwe: "CWE-78"
+    pattern-either:
+      - pattern: Process.Start($COMMAND + $INPUT)
+      - pattern: Process.Start($COMMAND, $INPUT)
+      - pattern: new ProcessStartInfo($COMMAND, $INPUT)
+      - pattern: $PSI.Arguments = $INPUT
+
+  # ============================================================
+  # XSS / UNSAFE HTML
+  # ============================================================
+  - id: csharp-xss-response-write
+    languages: [csharp]
+    severity: WARNING
+    message: "Raw data written to the HTTP response may cause XSS. HTML-encode untrusted values."
+    metadata:
+      category: security
+      cwe: "CWE-79"
+    pattern-either:
+      - pattern: Response.Write($DATA)
+      - pattern: $RESPONSE.Write($DATA)
+      - pattern: Html.Raw($DATA)
+
+  - id: csharp-xss-html-string-interpolation
+    languages: [csharp]
+    severity: WARNING
+    message: "HTML is constructed using interpolated data. Verify that untrusted values are contextually encoded."
+    metadata:
+      category: security
+      cwe: "CWE-79"
+    pattern-either:
+      - pattern: Response.Write($"...{$DATA}...")
+
+  # ============================================================
+  # INSECURE DESERIALIZATION
+  # ============================================================
+  - id: csharp-binaryformatter-deserialization
+    languages: [csharp]
+    severity: ERROR
+    message: "BinaryFormatter is insecure. Replace it with a safer serialization format."
+    metadata:
+      category: security
+      cwe: "CWE-502"
+    pattern-either:
+      - pattern: $BF.Deserialize($DATA)
+      - pattern: new BinaryFormatter()
+
+  - id: csharp-netdatacontract-deserialization
+    languages: [csharp]
+    severity: ERROR
+    message: "NetDataContractSerializer can be dangerous with untrusted data. Review and replace if possible."
+    metadata:
+      category: security
+      cwe: "CWE-502"
+    pattern-either:
+      - pattern: $SER.ReadObject($STREAM)
+      - pattern: new NetDataContractSerializer()
+
+  - id: csharp-newtonsoft-type-name-handling
+    languages: [csharp]
+    severity: WARNING
+    message: "Review Newtonsoft.Json TypeNameHandling. Avoid TypeNameHandling.All or Auto for untrusted JSON."
+    metadata:
+      category: security
+      cwe: "CWE-502"
+    pattern-either:
+      - pattern: new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.All, ... }
+      - pattern: new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.Auto, ... }
+
+  # ============================================================
+  # WEAK CRYPTOGRAPHY
+  # ============================================================
+  - id: csharp-weak-md5
+    languages: [csharp]
+    severity: WARNING
+    message: "MD5 is unsuitable for security-sensitive hashing. Use a modern cryptographic algorithm."
+    metadata:
+      category: security
+      cwe: "CWE-327"
+    pattern-either:
+      - pattern: MD5.Create()
+      - pattern: new MD5CryptoServiceProvider()
+      - pattern: new MD5Managed()
+
+  - id: csharp-weak-sha1
+    languages: [csharp]
+    severity: WARNING
+    message: "SHA-1 is weak for security-sensitive uses. Prefer a modern cryptographic algorithm."
+    metadata:
+      category: security
+      cwe: "CWE-327"
+    pattern-either:
+      - pattern: SHA1.Create()
+      - pattern: new SHA1Managed()
+      - pattern: new SHA1CryptoServiceProvider()
+
+  - id: csharp-weak-des
+    languages: [csharp]
+    severity: WARNING
+    message: "DES is obsolete and weak. Use a modern authenticated encryption scheme."
+    metadata:
+      category: security
+      cwe: "CWE-327"
+    pattern-either:
+      - pattern: DES.Create()
+      - pattern: new DESCryptoServiceProvider()
+      - pattern: TripleDES.Create()
+
+  - id: csharp-ecb-encryption-mode
+    languages: [csharp]
+    severity: WARNING
+    message: "ECB encryption mode does not provide semantic security. Use an appropriate modern mode."
+    metadata:
+      category: security
+      cwe: "CWE-327"
+    pattern: $ALG.Mode = CipherMode.ECB
+
+  # ============================================================
+  # HARDCODED SECRETS
+  # ============================================================
+  - id: csharp-hardcoded-password-assignment
+    languages: [csharp]
+    severity: WARNING
+    message: "Possible hardcoded credential. Load secrets from secure configuration or a secrets manager."
+    metadata:
+      category: security
+      cwe: "CWE-798"
+    patterns:
+      - pattern-either:
+          - pattern: string $VAR = "$VALUE";
+          - pattern: $OBJ.Password = "$VALUE";
+          - pattern: $OBJ.ApiKey = "$VALUE";
+          - pattern: $OBJ.Secret = "$VALUE";
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: (?i).*(password|passwd|pwd|secret|apikey|api_key|token|credential).*
+
+  - id: csharp-hardcoded-crypto-key
+    languages: [csharp]
+    severity: WARNING
+    message: "Review cryptographic key assignment for hardcoded key material."
+    metadata:
+      category: security
+      cwe: "CWE-321"
+    pattern-either:
+      - pattern: $ALG.Key = Encoding.UTF8.GetBytes("...");
+      - pattern: $ALG.Key = Convert.FromBase64String("...");
+      - pattern: $ALG.IV = Convert.FromBase64String("...");
+
+  # ============================================================
+  # TLS / CERTIFICATE VALIDATION
+  # ============================================================
+  - id: csharp-tls-certificate-validation-bypass
+    languages: [csharp]
+    severity: ERROR
+    message: "TLS certificate validation may be disabled. Never trust all certificates in production."
+    metadata:
+      category: security
+      cwe: "CWE-295"
+    pattern-either:
+      - pattern: ServicePointManager.ServerCertificateValidationCallback = ...;
+      - pattern: ServicePointManager.ServerCertificateValidationCallback += ...;
+      - pattern: $HANDLER.ServerCertificateCustomValidationCallback = (..., ..., ..., ...) => true;
+      - pattern: $HANDLER.ServerCertificateCustomValidationCallback = delegate { return true; };
+
+  # ============================================================
+  # SENSITIVE INFORMATION LOGGING
+  # ============================================================
+  - id: csharp-sensitive-data-logging
+    languages: [csharp]
+    severity: WARNING
+    message: "Potential sensitive information in logging. Do not log passwords, tokens, secrets, or personal data."
+    metadata:
+      category: security
+      cwe: "CWE-532"
+    patterns:
+      - pattern-either:
+          - pattern: $LOGGER.LogInformation("...password...", ...);
+          - pattern: $LOGGER.LogWarning("...password...", ...);
+          - pattern: $LOGGER.LogError("...password...", ...);
+          - pattern: $LOGGER.LogInformation("...token...", ...);
+          - pattern: $LOGGER.LogWarning("...token...", ...);
+          - pattern: $LOGGER.LogError("...token...", ...);
+          - pattern: $LOGGER.LogInformation("...secret...", ...);
+          - pattern: $LOGGER.LogError("...secret...", ...);
+          - pattern: Console.WriteLine("...password...", ...);
+          - pattern: Console.WriteLine("...token...", ...)
+
+  # ============================================================
+  # INSECURE RANDOMNESS
+  # ============================================================
+  - id: csharp-insecure-random
+    languages: [csharp]
+    severity: WARNING
+    message: "System.Random is not cryptographically secure. Use RandomNumberGenerator for security tokens and OTPs."
+    metadata:
+      category: security
+      cwe: "CWE-338"
+    pattern-either:
+      - pattern: new Random()
+      - pattern: new Random($SEED)
+
+  # ============================================================
+  # CORS MISCONFIGURATION
+  # ============================================================
+  - id: csharp-cors-allow-any-origin
+    languages: [csharp]
+    severity: WARNING
+    message: "CORS allows any origin. Restrict origins to trusted sites where appropriate."
+    metadata:
+      category: security
+      cwe: "CWE-942"
+    pattern-either:
+      - pattern: $BUILDER.AllowAnyOrigin()
+      - pattern: $BUILDER.SetIsOriginAllowed($FUNC)
+
+  # ============================================================
+  # INSECURE COOKIES
+  # ============================================================
+  - id: csharp-cookie-httponly-disabled
+    languages: [csharp]
+    severity: WARNING
+    message: "Cookie HttpOnly is explicitly disabled. Avoid this for session or authentication cookies."
+    metadata:
+      category: security
+      cwe: "CWE-1004"
+    pattern: new CookieOptions { ..., HttpOnly = false, ... }
+
+  - id: csharp-cookie-secure-disabled
+    languages: [csharp]
+    severity: WARNING
+    message: "Cookie Secure is explicitly disabled. Authentication cookies should generally require HTTPS."
+    metadata:
+      category: security
+      cwe: "CWE-614"
+    pattern: new CookieOptions { ..., Secure = false, ... }
+
+  # ============================================================
+  # XML / XXE
+  # ============================================================
+  - id: csharp-xml-document-load
+    languages: [csharp]
+    severity: WARNING
+    message: "Review XML parsing configuration. Disable external entity resolution for untrusted XML."
+    metadata:
+      category: security
+      cwe: "CWE-611"
+    pattern-either:
+      - pattern: $DOC.Load($INPUT)
+      - pattern: XmlReader.Create($INPUT)
+      - pattern: new XmlDocument()
+
+  - id: csharp-xml-dtd-processing
+    languages: [csharp]
+    severity: WARNING
+    message: "DTD processing is enabled. Prohibit DTDs when parsing untrusted XML."
+    metadata:
+      category: security
+      cwe: "CWE-611"
+    pattern: new XmlReaderSettings { ..., DtdProcessing = DtdProcessing.Parse, ... }
+
+  # ============================================================
+  # PATH TRAVERSAL / FILE ACCESS
+  # ============================================================
+  - id: csharp-file-access-user-path
+    languages: [csharp]
+    severity: WARNING
+    message: "File operation uses a dynamic path. Validate and constrain paths to an approved directory."
+    metadata:
+      category: security
+      cwe: "CWE-22"
+    pattern-either:
+      - pattern: File.ReadAllText($PATH)
+      - pattern: File.ReadAllBytes($PATH)
+      - pattern: File.WriteAllText($PATH, ...)
+      - pattern: File.WriteAllBytes($PATH, ...)
+      - pattern: File.Delete($PATH)
+      - pattern: File.Open($PATH, ...)
+      - pattern: new FileStream($PATH, ...)
+
+  # ============================================================
+  # REFLECTION / DYNAMIC LOADING
+  # ============================================================
+  - id: csharp-dynamic-type-loading
+    languages: [csharp]
+    severity: WARNING
+    message: "Dynamic type or assembly loading can be dangerous when the input is untrusted. Use an allowlist."
+    metadata:
+      category: security
+      cwe: "CWE-470"
+    pattern-either:
+      - pattern: Type.GetType($NAME)
+      - pattern: Assembly.Load($NAME)
+      - pattern: Assembly.LoadFrom($PATH)
+      - pattern: Activator.CreateInstance($TYPE)
+
+  # ============================================================
+  # OPEN REDIRECTS
+  # ============================================================
+  - id: csharp-open-redirect
+    languages: [csharp]
+    severity: WARNING
+    message: "Redirect target may be externally controlled. Validate against an allowlist of local or trusted URLs."
+    metadata:
+      category: security
+      cwe: "CWE-601"
+    pattern-either:
+      - pattern: $CTRL.Redirect($URL)
+      - pattern: Response.Redirect($URL)
+      - pattern: Redirect($URL)
+
+  # ============================================================
+  # SSRF
+  # ============================================================
+  - id: csharp-dynamic-http-request
+    languages: [csharp]
+    severity: WARNING
+    message: "HTTP request uses a dynamic URL. Validate destinations to prevent SSRF."
+    metadata:
+      category: security
+      cwe: "CWE-918"
+    pattern-either:
+      - pattern: $CLIENT.GetAsync($URL)
+      - pattern: $CLIENT.GetStringAsync($URL)
+      - pattern: $CLIENT.GetByteArrayAsync($URL)
+      - pattern: new Uri($URL)
+
+  # ============================================================
+  # LDAP INJECTION
+  # ============================================================
+  - id: csharp-ldap-filter-concatenation
+    languages: [csharp]
+    severity: WARNING
+    message: "LDAP filter is dynamically constructed. Escape filter values or use safe APIs."
+    metadata:
+      category: security
+      cwe: "CWE-90"
+    pattern-either:
+      - pattern: new DirectorySearcher($FILTER + $INPUT)
+      - pattern: $SEARCHER.Filter = $FILTER + $INPUT
+      - pattern: $SEARCHER.Filter = $"=~/$INPUT/"
+
+  # ============================================================
+  # REGEX DENIAL OF SERVICE
+  # ============================================================
+  - id: csharp-regex-without-timeout
+    languages: [csharp]
+    severity: WARNING
+    message: "Regex construction or matching may lack a timeout. Use a bounded timeout for untrusted input."
+    metadata:
+      category: security
+      cwe: "CWE-1333"
+    pattern-either:
+      - pattern: new Regex($PATTERN)
+      - pattern: Regex.IsMatch($INPUT, $PATTERN)
+      - pattern: Regex.Match($INPUT, $PATTERN)
+
+  # ============================================================
+  # PASSWORD HASHING
+  # ============================================================
+  - id: csharp-password-hash-weak-algorithm
+    languages: [csharp]
+    severity: WARNING
+    message: "Weak hashing API may be used for password storage. Use a password hashing scheme such as Argon2id, bcrypt, or PBKDF2."
+    metadata:
+      category: security
+      cwe: "CWE-916"
+    pattern-either:
+      - pattern: MD5.HashData($PASSWORD)
+      - pattern: SHA1.HashData($PASSWORD)
+      - pattern: SHA256.HashData($PASSWORD)
+
+  # ============================================================
+  # JWT / TOKEN VALIDATION
+  # ============================================================
+  - id: csharp-jwt-signature-validation-disabled
+    languages: [csharp]
+    severity: ERROR
+    message: "JWT signature validation may be disabled. Never accept unsigned or unverified tokens."
+    metadata:
+      category: security
+      cwe: "CWE-347"
+    pattern-either:
+      - pattern: new TokenValidationParameters { ..., ValidateIssuerSigningKey = false, ... }
+      - pattern: new TokenValidationParameters { ..., RequireSignedTokens = false, ... }
+
+  - id: csharp-jwt-lifetime-validation-disabled
+    languages: [csharp]
+    severity: WARNING
+    message: "JWT lifetime validation is disabled. Validate expiration and token lifetime."
+    metadata:
+      category: security
+      cwe: "CWE-613"
+    pattern: new TokenValidationParameters { ..., ValidateLifetime = false, ... }
+
+  # ============================================================
+  # DEBUG / ERROR INFORMATION LEAKAGE
+  # ============================================================
+  - id: csharp-exception-details-response
+    languages: [csharp]
+    severity: WARNING
+    message: "Exception details may be exposed to clients. Return generic errors and log details securely."
+    metadata:
+      category: security
+      cwe: "CWE-209"
+    pattern-either:
+      - pattern: Response.Write($EX.ToString())
+      - pattern: return $EX.ToString()
+      - pattern: Content($EX.ToString())
+
+  - id: csharp-debugger-launch
+    languages: [csharp]
+    severity: WARNING
+    message: "Debugger.Launch detected. Remove development debugging behavior from production code."
+    metadata:
+      category: security
+      cwe: "CWE-489"
+    pattern: Debugger.Launch()
+
+  # ============================================================
+  # DANGEROUS DYNAMIC CODE
+  # ============================================================
+  - id: csharp-codedom-compile
+    languages: [csharp]
+    severity: ERROR
+    message: "Dynamic code compilation can execute attacker-controlled code. Review input trust boundaries."
+    metadata:
+      category: security
+      cwe: "CWE-94"
+    pattern-either:
+      - pattern: $PROVIDER.CompileAssemblyFromSource(...)
+      - pattern: $PROVIDER.CompileAssemblyFromFile(...)
+
+  # ============================================================
+  # UNSAFE FILE / TEMP FILE USAGE
+  # ============================================================
+  - id: csharp-predictable-temp-file
+    languages: [csharp]
+    severity: WARNING
+    message: "Predictable temporary file path detected. Use secure temporary-file creation."
+    metadata:
+      category: security
+      cwe: "CWE-377"
+    pattern-either:
+      - pattern: Path.GetTempPath() + $NAME
+      - pattern: Path.Combine(Path.GetTempPath(), $NAME)
+
+  # ============================================================
+  # CODE QUALITY / ROBUSTNESS
+  # ============================================================
+  - id: csharp-config-int-conversion
+    languages: [csharp]
+    severity: WARNING
+    message: "Configuration value converted directly to an integer. Validate presence, format, and acceptable range."
+    metadata:
+      category: correctness
+      cwe: "CWE-20"
+    pattern-either:
+      - pattern: Convert.ToInt16($CONFIG)
+      - pattern: Convert.ToInt32($CONFIG)
+      - pattern: Convert.ToInt64($CONFIG)
+
+  - id: csharp-token-validation-disabled-property
+    languages: [csharp]
+    severity: WARNING
+    message: "ValidationTokenRequired returns false. Verify that this processor is intentionally exempt from token validation."
+    metadata:
+      category: security
+      cwe: "CWE-306"
+    pattern-regex: |
+      (?s)public\s+override\s+bool\s+ValidationTokenRequired\s*\{[^}]*?get\s*\{[^}]*?return\s+false\s*;[^}]*?\}

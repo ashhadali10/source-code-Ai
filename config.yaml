@@ -1,49 +1,155 @@
 scanner:
-  target_languages:
-  - java
-  - javascript
-  - vue
-  - esql
-  - docker
-  exclude_dirs:
-  - node_modules
-  - target
-  - build
-  - dist
-  - coverage
-  - vendor
-  - venv
-  - .git
-  - __pycache__
-  - .scanner_cache
+  target_languages: ["java", "javascript", "vue", "esql", "docker", "csharp", "cs"]
+  exclude_dirs: ["node_modules", "target", "build", "dist", "coverage", "vendor", "venv", ".git", "__pycache__", ".scanner_cache", "bin", "obj"]
+
+# ═══════════════════════════════════════════════════════════
+# EXCLUDE — sab scanners isko respect karenge
+# ═══════════════════════════════════════════════════════════
+exclude:
+  enabled: true
+  paths:
+    - "tests/"
+    - "test/"
+    - "**/__tests__/**"
+    - "migrations/"
+    - "*.min.js"
+    - "*.bundle.js"
+    - "generated/"
+    - "*.spec.js"
+    - "*.test.js"
+  extensions: []
+  rules: []
+
+# ═══════════════════════════════════════════════════════════
+# SMART REVIEW — AI sirf CRITICAL/HIGH, whitelist, dedup
+# (ye section ab scan.py me actually use hota hai; scan_rules.yaml ke upar override karta hai)
+# ═══════════════════════════════════════════════════════════
+smart_review:
+  review_severities: ["CRITICAL", "HIGH"]
+
+  # Ye rules AI review NA karein — direct TRUE_POSITIVE
+  always_true_positive:
+    - "hardcoded"
+    - "hard-coded"
+    - "generic.secrets"
+    - "detected-aws"
+    - "detected-generic-api-key"
+    - "detected-private-key"
+    - "private-key"
+    - "detected-password"
+    - "aws-access-token"
+    - "slack-token"
+    - "github-pat"
+    - "detected-google-api-key"
+
+  deduplicate: true
+
+# ═══════════════════════════════════════════════════════════
+# AI TRIAGE — how many findings the AI looks at, and how duplicates are merged
+# ═══════════════════════════════════════════════════════════
+ai_triage:
+  max_findings: 40          # AI budget per scan: most severe first. 0 = unlimited
+  chunk_size: 25            # findings per AI chunk (cache is saved after each chunk; Ctrl+C keeps progress)
+  dedup_mode: pattern       # pattern = same rule + same code shape in N files -> 1 finding, N locations
+                            # rule    = same rule + same message (old behaviour, merges more, less accurate)
+
+# ═══════════════════════════════════════════════════════════
+# LLM  (Ollama)   Tuned for: RTX 5080 Laptop 16 GB VRAM, 32 GB RAM
+# ═══════════════════════════════════════════════════════════
 llm:
   provider: ollama
   url: http://localhost:11434/api/chat
-  model: qwen2.5-coder:14b
+  # ONE model stays loaded in VRAM = no model swapping = fastest.
+  # q5_1 14B is ~10.5 GB: fits in 16 GB together with an 8k context.
   models:
-  - qwen2.5-coder:14b
-  timeout: 180
-  max_workers: 1
-  num_ctx: 8192
-  num_predict: 1024
-  keep_alive: 5m
-  review_mode: never
+    - qwen2.5-coder:14b-instruct-q5_1
+  # Optional stronger second opinion (different model family, MoE so it is quick even with partial CPU offload).
+  # Needs ~19 GB -> Ollama will split it between GPU and RAM. Uncomment to try:
+  # reviewer_model: qwen3-coder:30b
+  timeout: 600
+  max_workers: 2            # set  OLLAMA_NUM_PARALLEL=2  for Ollama (see README / answer); with 1 it just queues
+  retries: 2
+  keep_alive: 60m
+  num_ctx: 8192             # keep this CONSTANT: changing it between requests makes Ollama reload the model
+  num_predict: 900
+  temperature: 0.0
+  structured_output: true
+  review_mode: auto         # auto = second look only at TRUE_POSITIVE / HIGH+ / low-confidence results
   min_confidence: 0.6
+  review_conf_threshold: 0.85
+  min_evidence_ratio: 0.7   # share of quoted evidence lines that must exist verbatim in the code (was 0.5)
+  require_sink_anchor: true # a TRUE_POSITIVE must quote the flagged line itself
+
+  # ── context sent to the model ──
+  compact_context: true     # first try ONLY flagged lines +/- compact_context_lines (small, fast prompt) ...
+  compact_context_lines: 6
+  compact_max_chars: 1800
+  #   ... and use the whole function + helpers only if the model needs more, or if the rest of the function
+  #   contains an input source / validation call.
+  context_lines: 12
+  max_function_lines: 60
+  max_context_chars: 6000
+  fix_max_chars: 6000
+  whole_file_max_chars: 10000   # for the optional AI file finder
+
+ai_mode:
+  vulnerability_finder: false   # AI looks for NEW issues in small files (more false positives; enable when needed)
+  finding_reviewer: true        # AI validates Semgrep/Trivy findings (strict, evidence based)
+
+ai_review_options:
+  review_findings: false
+  review_whole_file: false
+  review_fixes: false
+
+trivy:
+  modes:
+    misconfig: true
+    sca: true
+    sbom: true
+  severity: ["CRITICAL", "HIGH", "MEDIUM"]
+  sbom_format: "spdx-json"
+  sbom_output_dir: "./reports/sbom"
+  timeout: 600
+
 ai_code_review:
   enabled: false
   max_file_lines: 150
   max_total_lines: 600
+  only_files_with_findings: true   # review only files Semgrep already flagged (runs after Semgrep)
+
+# ═══════════════════════════════════════════════════════════
+# PERFORMANCE
+# ═══════════════════════════════════════════════════════════
+performance:
+  parallel_scanners: true   # Semgrep, Hadolint, Gitleaks, Trivy (and the AI finder) run at the same time
+  max_workers: 4
+
+cache:
+  enabled: true             # skip unchanged files / unchanged dependencies on the next scan
+  dir: .scanner_cache       # (disable once with:  SCANNER_NO_CACHE=1 python main.py scan ...)
+  semgrep_ttl_days: 7       # registry rule packs update online, so cached Semgrep results expire
+  trivy_ttl_hours: 12       # the CVE database updates daily
+
+# slow_mode is only for cooling a laptop down. It is OFF by default because it makes scans very slow.
+# When enabled: findings are processed in batches of batch_size with a pause between batches.
+# delay_between_findings > 0 brings back the old "one finding at a time" mode (slower, reloads models).
+slow_mode:
+  enabled: false
+  delay_between_findings: 0
+  batch_size: 10
+  long_pause_after_batch: 60
+  pause_before_start: 0
+  skip_validated: true
+
 database:
   path: .scanner_data/scanner.db
+
 reporting:
   output_dir: ./reports
   mask_secrets: true
-  snippet_lines: 50
+
 tools:
   semgrep: true
   gitleaks: true
   hadolint: true
   trivy: true
-ai_mode:
-  vulnerability_finder: false
-  finding_reviewer: true

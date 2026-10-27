@@ -82,3 +82,10 @@ Thumbs.db
 coverage/
 .nyc_output/
 .pytest_cache/
+reports/
+sca_reports/
+.scanner_data/
+.scanner_cache/
+sysinfo.txt
+__pycache__/
+*.pyc

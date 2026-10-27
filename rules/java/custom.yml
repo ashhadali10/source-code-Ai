@@ -1,0 +1,1346 @@
+# =============================================================================
+# Java custom Semgrep rules (Spring, Servlet, JDBC/JPA, MyBatis)
+#
+# How the metadata block is consumed by semgrep_engine.py
+#   metadata.name        -> "vulnerability_name"  (clean title shown in the report)
+#   metadata.cwe         -> "cwe"                 (string or list)
+#   metadata.owasp       -> "owasp"               (string or list)
+#   metadata.confidence  -> "confidence"          (HIGH / MEDIUM / LOW)
+#   metadata.language    -> "language"
+#   severity ERROR | WARNING | INFO  ->  HIGH | MEDIUM | LOW
+#       (metadata.severity, if you add one, overrides this mapping)
+#   message              -> "message"             (what is wrong + how to fix it)
+# =============================================================================
+rules:
+  # ==========================================================================
+  # A03:2021 INJECTION
+  # ==========================================================================
+  - id: java-sql-injection-tainted
+    languages: [java]
+    mode: taint
+    severity: ERROR
+    message: >-
+      SQL Injection: untrusted HTTP input reaches a SQL statement without parameter binding.
+      Use PreparedStatement / named parameters (setString, setLong, :name) instead of building
+      the query with string concatenation or formatting.
+    metadata:
+      name: "SQL Injection"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"
+      owasp: "A03:2021 - Injection"
+    pattern-sources:
+      - pattern: $REQ.getParameter(...)
+      - pattern: $REQ.getParameterValues(...)
+      - pattern: $REQ.getParameterMap()
+      - pattern: $REQ.getHeader(...)
+      - pattern: $REQ.getQueryString()
+      - pattern: $REQ.getPathInfo()
+      - pattern: $REQ.getCookies()
+      - pattern: $REQ.getReader()
+      - pattern: $REQ.getInputStream()
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $RET $M(..., @$ANN $TYPE $SRC, ...) {...}
+              - pattern-inside: |
+                  $RET $M(..., @$ANN(...) $TYPE $SRC, ...) {...}
+          - metavariable-regex:
+              metavariable: $ANN
+              regex: ^(RequestParam|PathVariable|RequestHeader|CookieValue|RequestPart|MatrixVariable|RequestBody|ModelAttribute|QueryParam|PathParam|FormParam|HeaderParam|CookieParam|BeanParam)$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(?!(int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|UUID|BigDecimal|BigInteger|Pageable|HttpServletRequest|HttpServletResponse|Model|Principal)$)
+          - focus-metavariable: $SRC
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $S.executeQuery($Q)
+              - pattern: $S.executeUpdate($Q, ...)
+              - pattern: $S.executeLargeUpdate($Q, ...)
+              - pattern: $S.execute($Q, ...)
+              - pattern: $S.addBatch($Q)
+              - pattern: $C.prepareStatement($Q, ...)
+              - pattern: $C.prepareCall($Q, ...)
+              - pattern: $C.nativeSQL($Q)
+              - pattern: $EM.createNativeQuery($Q, ...)
+              - pattern: $EM.createQuery($Q, ...)
+              - pattern: $S.createSQLQuery($Q)
+              - pattern: $S.createNativeQuery($Q, ...)
+              - pattern: $J.queryForObject($Q, ...)
+              - pattern: $J.queryForList($Q, ...)
+              - pattern: $J.queryForMap($Q, ...)
+              - pattern: $J.queryForRowSet($Q, ...)
+              - pattern: $J.batchUpdate($Q, ...)
+              - pattern: (JdbcTemplate $J).query($Q, ...)
+              - pattern: (JdbcTemplate $J).update($Q, ...)
+              - pattern: (JdbcTemplate $J).execute($Q, ...)
+              - pattern: (NamedParameterJdbcTemplate $J).query($Q, ...)
+              - pattern: (NamedParameterJdbcTemplate $J).update($Q, ...)
+              - pattern: (JdbcOperations $J).query($Q, ...)
+              - pattern: (JdbcOperations $J).update($Q, ...)
+          - focus-metavariable: $Q
+    pattern-sanitizers:
+      - pattern: Integer.parseInt(...)
+      - pattern: Integer.valueOf(...)
+      - pattern: Long.parseLong(...)
+      - pattern: Long.valueOf(...)
+      - pattern: Double.parseDouble(...)
+      - pattern: Boolean.parseBoolean(...)
+      - pattern: UUID.fromString(...)
+      - pattern: new BigDecimal(...)
+      - pattern: $ENC.encodeForSQL(...)
+
+  - id: java-sql-dynamic-query-no-preparedstatement
+    languages: [java]
+    severity: WARNING
+    message: >-
+      Missing PreparedStatement: the SQL string is built dynamically (concatenation, String.format
+      or plain Statement). Use a PreparedStatement with '?' placeholders and bind values with
+      setXxx(), or a parameterised JPA/Hibernate query (:name).
+    metadata:
+      name: "SQL Injection (PreparedStatement Not Used)"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"
+      owasp: "A03:2021 - Injection"
+    patterns:
+      - pattern-either:
+          # java.sql.Statement executing anything that is not a constant string
+          - patterns:
+              - pattern-either:
+                  - pattern: (Statement $S).$M($Q, ...)
+                  - pattern: $C.createStatement(...).$M($Q, ...)
+              - metavariable-regex:
+                  metavariable: $M
+                  regex: ^(execute|executeQuery|executeUpdate|executeLargeUpdate|addBatch)$
+              - pattern-not: (Statement $S).$M("...", ...)
+              - pattern-not: $C.createStatement(...).$M("...", ...)
+          # Query text built by concatenation / formatting and handed to a query API
+          - patterns:
+              - pattern-either:
+                  - pattern: $C.prepareStatement($Q, ...)
+                  - pattern: $C.prepareCall($Q, ...)
+                  - pattern: $EM.createNativeQuery($Q, ...)
+                  - pattern: $EM.createQuery($Q, ...)
+                  - pattern: $S.createSQLQuery($Q)
+                  - pattern: $S.createNativeQuery($Q, ...)
+                  - pattern: $J.queryForObject($Q, ...)
+                  - pattern: $J.queryForList($Q, ...)
+                  - pattern: $J.queryForMap($Q, ...)
+                  - pattern: $J.batchUpdate($Q, ...)
+                  - pattern: (JdbcTemplate $J).query($Q, ...)
+                  - pattern: (JdbcTemplate $J).update($Q, ...)
+                  - pattern: (JdbcTemplate $J).execute($Q, ...)
+                  - pattern: (NamedParameterJdbcTemplate $J).query($Q, ...)
+                  - pattern: (NamedParameterJdbcTemplate $J).update($Q, ...)
+              - metavariable-pattern:
+                  metavariable: $Q
+                  patterns:
+                    - pattern-either:
+                        - pattern: $A + $B
+                        - pattern: String.format(...)
+                        - pattern: $A.formatted(...)
+                        - pattern: $A.concat(...)
+                    - pattern-not: '"..." + "..."'
+
+  - id: java-mybatis-dollar-placeholder-xml
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      MyBatis '${...}' is substituted into the SQL text as-is (no binding). Use '#{...}' so the
+      value is bound as a parameter. For dynamic ORDER BY / table names, map the input to an
+      allow-list in Java first.
+    metadata:
+      name: "SQL Injection (MyBatis ${} Placeholder)"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"
+      owasp: "A03:2021 - Injection"
+    paths:
+      include:
+        - "*.xml"
+    patterns:
+      - pattern-regex: (?s)<(?:select|insert|update|delete|sql)\b[^>]*>(?:(?!</(?:select|insert|update|delete|sql)>).)*?(?P<PLACEHOLDER>\$\{[^}]+\})
+      - focus-metavariable: $PLACEHOLDER
+
+  - id: java-mybatis-dollar-placeholder-annotation
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      MyBatis '${...}' inside @Select/@Insert/@Update/@Delete is substituted into the SQL text
+      without binding. Use '#{...}'.
+    metadata:
+      name: "SQL Injection (MyBatis ${} Placeholder)"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"
+      owasp: "A03:2021 - Injection"
+    paths:
+      include:
+        - "*.java"
+    pattern-regex: '@(?:Select|Insert|Update|Delete)\s*\(\s*"[^"]*\$\{[^}]+\}'
+
+  - id: java-command-injection-tainted
+    languages: [java]
+    mode: taint
+    severity: ERROR
+    message: >-
+      OS Command Injection: untrusted input is used to build a system command. Avoid shelling out;
+      if unavoidable use ProcessBuilder with a fixed executable and an argument list, and validate
+      each argument against an allow-list.
+    metadata:
+      name: "OS Command Injection"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-78: Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')"
+      owasp: "A03:2021 - Injection"
+    pattern-sources:
+      - pattern: $REQ.getParameter(...)
+      - pattern: $REQ.getParameterValues(...)
+      - pattern: $REQ.getParameterMap()
+      - pattern: $REQ.getHeader(...)
+      - pattern: $REQ.getQueryString()
+      - pattern: $REQ.getPathInfo()
+      - pattern: $REQ.getCookies()
+      - pattern: $REQ.getReader()
+      - pattern: $REQ.getInputStream()
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $RET $M(..., @$ANN $TYPE $SRC, ...) {...}
+              - pattern-inside: |
+                  $RET $M(..., @$ANN(...) $TYPE $SRC, ...) {...}
+          - metavariable-regex:
+              metavariable: $ANN
+              regex: ^(RequestParam|PathVariable|RequestHeader|CookieValue|RequestPart|MatrixVariable|RequestBody|ModelAttribute|QueryParam|PathParam|FormParam|HeaderParam|CookieParam|BeanParam)$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(?!(int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|UUID|BigDecimal|BigInteger|Pageable|HttpServletRequest|HttpServletResponse|Model|Principal)$)
+          - focus-metavariable: $SRC
+    pattern-sinks:
+      - pattern: Runtime.getRuntime().exec(...)
+      - pattern: new ProcessBuilder(...)
+      - pattern: $PB.command(...)
+    pattern-sanitizers:
+      - pattern: Integer.parseInt(...)
+      - pattern: Integer.valueOf(...)
+      - pattern: Long.parseLong(...)
+      - pattern: Long.valueOf(...)
+      - pattern: Double.parseDouble(...)
+      - pattern: Boolean.parseBoolean(...)
+      - pattern: UUID.fromString(...)
+      - pattern: new BigDecimal(...)
+
+  - id: java-expression-language-injection
+    languages: [java]
+    mode: taint
+    severity: ERROR
+    message: >-
+      Expression Language Injection: untrusted input is evaluated as a SpEL / OGNL / MVEL / script
+      expression, which can lead to remote code execution. Never evaluate user-supplied expressions;
+      use SimpleEvaluationContext for SpEL and map input to fixed operations.
+    metadata:
+      name: "Expression Language Injection (SpEL/OGNL)"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-917: Improper Neutralization of Special Elements used in an Expression Language Statement ('Expression Language Injection')"
+      owasp: "A03:2021 - Injection"
+    pattern-sources:
+      - pattern: $REQ.getParameter(...)
+      - pattern: $REQ.getParameterValues(...)
+      - pattern: $REQ.getParameterMap()
+      - pattern: $REQ.getHeader(...)
+      - pattern: $REQ.getQueryString()
+      - pattern: $REQ.getPathInfo()
+      - pattern: $REQ.getCookies()
+      - pattern: $REQ.getReader()
+      - pattern: $REQ.getInputStream()
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $RET $M(..., @$ANN $TYPE $SRC, ...) {...}
+              - pattern-inside: |
+                  $RET $M(..., @$ANN(...) $TYPE $SRC, ...) {...}
+          - metavariable-regex:
+              metavariable: $ANN
+              regex: ^(RequestParam|PathVariable|RequestHeader|CookieValue|RequestPart|MatrixVariable|RequestBody|ModelAttribute|QueryParam|PathParam|FormParam|HeaderParam|CookieParam|BeanParam)$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(?!(int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|UUID|BigDecimal|BigInteger|Pageable|HttpServletRequest|HttpServletResponse|Model|Principal)$)
+          - focus-metavariable: $SRC
+    pattern-sinks:
+      - pattern: $P.parseExpression($X, ...)
+      - pattern: Ognl.getValue($X, ...)
+      - pattern: Ognl.parseExpression($X)
+      - pattern: MVEL.eval($X, ...)
+      - pattern: (ScriptEngine $E).eval($X, ...)
+    pattern-sanitizers:
+      - pattern: Integer.parseInt(...)
+      - pattern: Integer.valueOf(...)
+      - pattern: Long.parseLong(...)
+      - pattern: Long.valueOf(...)
+      - pattern: Double.parseDouble(...)
+      - pattern: Boolean.parseBoolean(...)
+      - pattern: UUID.fromString(...)
+      - pattern: new BigDecimal(...)
+
+  - id: java-ldap-injection
+    languages: [java]
+    mode: taint
+    severity: ERROR
+    message: >-
+      LDAP Injection: untrusted input is placed in an LDAP filter. Escape it with
+      LdapEncoder.filterEncode / Encode.forLDAP or use parameterised filters.
+    metadata:
+      name: "LDAP Injection"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-90: Improper Neutralization of Special Elements used in an LDAP Query ('LDAP Injection')"
+      owasp: "A03:2021 - Injection"
+    pattern-sources:
+      - pattern: $REQ.getParameter(...)
+      - pattern: $REQ.getParameterValues(...)
+      - pattern: $REQ.getParameterMap()
+      - pattern: $REQ.getHeader(...)
+      - pattern: $REQ.getQueryString()
+      - pattern: $REQ.getPathInfo()
+      - pattern: $REQ.getCookies()
+      - pattern: $REQ.getReader()
+      - pattern: $REQ.getInputStream()
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $RET $M(..., @$ANN $TYPE $SRC, ...) {...}
+              - pattern-inside: |
+                  $RET $M(..., @$ANN(...) $TYPE $SRC, ...) {...}
+          - metavariable-regex:
+              metavariable: $ANN
+              regex: ^(RequestParam|PathVariable|RequestHeader|CookieValue|RequestPart|MatrixVariable|RequestBody|ModelAttribute|QueryParam|PathParam|FormParam|HeaderParam|CookieParam|BeanParam)$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(?!(int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|UUID|BigDecimal|BigInteger|Pageable|HttpServletRequest|HttpServletResponse|Model|Principal)$)
+          - focus-metavariable: $SRC
+    pattern-sinks:
+      - pattern: (DirContext $C).search(...)
+      - pattern: (InitialDirContext $C).search(...)
+      - pattern: (LdapContext $C).search(...)
+      - pattern: (LdapTemplate $T).search(...)
+      - pattern: (LdapTemplate $T).authenticate(...)
+    pattern-sanitizers:
+      - pattern: LdapEncoder.filterEncode(...)
+      - pattern: LdapEncoder.nameEncode(...)
+      - pattern: Encode.forLDAP(...)
+      - pattern: Encode.forLDAPSearchFilter(...)
+      - pattern: $ENC.encodeForLDAP(...)
+
+  - id: java-xss-reflected-servlet
+    languages: [java]
+    mode: taint
+    severity: ERROR
+    message: >-
+      Reflected Cross-Site Scripting: untrusted input is written directly into the HTTP response.
+      HTML-encode it (OWASP Java Encoder Encode.forHtml, Spring HtmlUtils.htmlEscape) or render it
+      through an auto-escaping template engine.
+    metadata:
+      name: "Cross-Site Scripting (XSS)"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"
+      owasp: "A03:2021 - Injection"
+    pattern-sources:
+      - pattern: $REQ.getParameter(...)
+      - pattern: $REQ.getParameterValues(...)
+      - pattern: $REQ.getParameterMap()
+      - pattern: $REQ.getHeader(...)
+      - pattern: $REQ.getQueryString()
+      - pattern: $REQ.getPathInfo()
+      - pattern: $REQ.getCookies()
+      - pattern: $REQ.getReader()
+      - pattern: $REQ.getInputStream()
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $RET $M(..., @$ANN $TYPE $SRC, ...) {...}
+              - pattern-inside: |
+                  $RET $M(..., @$ANN(...) $TYPE $SRC, ...) {...}
+          - metavariable-regex:
+              metavariable: $ANN
+              regex: ^(RequestParam|PathVariable|RequestHeader|CookieValue|RequestPart|MatrixVariable|RequestBody|ModelAttribute|QueryParam|PathParam|FormParam|HeaderParam|CookieParam|BeanParam)$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(?!(int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|UUID|BigDecimal|BigInteger|Pageable|HttpServletRequest|HttpServletResponse|Model|Principal)$)
+          - focus-metavariable: $SRC
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $RES.getWriter().$M($X, ...)
+              - pattern: (PrintWriter $W).$M($X, ...)
+              - pattern: $RES.getOutputStream().$M($X, ...)
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(print|println|write|append|printf|format)$
+          - focus-metavariable: $X
+    pattern-sanitizers:
+      - pattern: Integer.parseInt(...)
+      - pattern: Integer.valueOf(...)
+      - pattern: Long.parseLong(...)
+      - pattern: Long.valueOf(...)
+      - pattern: Double.parseDouble(...)
+      - pattern: Boolean.parseBoolean(...)
+      - pattern: UUID.fromString(...)
+      - pattern: new BigDecimal(...)
+      - pattern: StringEscapeUtils.escapeHtml4(...)
+      - pattern: StringEscapeUtils.escapeHtml(...)
+      - pattern: HtmlUtils.htmlEscape(...)
+      - pattern: Encode.forHtml(...)
+      - pattern: Encode.forHtmlContent(...)
+      - pattern: Encode.forHtmlAttribute(...)
+      - pattern: Jsoup.clean(...)
+      - pattern: $ENC.encodeForHTML(...)
+
+  # ==========================================================================
+  # A01:2021 BROKEN ACCESS CONTROL  (IDOR, path traversal, open redirect, CSRF, CORS)
+  # ==========================================================================
+  - id: java-idor-unauthorized-object-lookup
+    languages: [java]
+    mode: taint
+    severity: WARNING
+    message: >-
+      Possible Insecure Direct Object Reference (IDOR): an object is loaded, changed or deleted using
+      an identifier taken from the request, and this method shows no ownership/authorisation check.
+      Verify the caller owns or may access the object (e.g. findByIdAndOwner(id, principal), a
+      @PreAuthorize/@PostAuthorize expression, or an explicit owner comparison).
+    metadata:
+      name: "Insecure Direct Object Reference (IDOR)"
+      category: security
+      language: java
+      confidence: LOW
+      cwe: "CWE-639: Authorization Bypass Through User-Controlled Key"
+      owasp: "A01:2021 - Broken Access Control"
+    pattern-sources:
+      - pattern: $REQ.getParameter(...)
+      - pattern: $REQ.getParameterValues(...)
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $RET $M(..., @$ANN $TYPE $SRC, ...) {...}
+              - pattern-inside: |
+                  $RET $M(..., @$ANN(...) $TYPE $SRC, ...) {...}
+          - metavariable-regex:
+              metavariable: $ANN
+              regex: ^(PathVariable|RequestParam|RequestBody|ModelAttribute|QueryParam|PathParam|FormParam|BeanParam)$
+          - focus-metavariable: $SRC
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $R.findById($ID)
+              - pattern: $R.getById($ID)
+              - pattern: $R.getOne($ID)
+              - pattern: $R.getReferenceById($ID)
+              - pattern: $R.findOne($ID)
+              - pattern: $R.deleteById($ID)
+              - pattern: $EM.find($CLS, $ID, ...)
+              - pattern: $S.get($CLS, $ID)
+              - pattern: $S.load($CLS, $ID)
+              - patterns:
+                  - pattern: $SVC.$FN($ID, ...)
+                  - metavariable-regex:
+                      metavariable: $FN
+                      regex: (?i)^(?!.*(AndUser|AndOwner|ForUser|ForOwner|ForCurrent|ByUser|ByOwner|AndCustomer|AndTenant|AndAccount|Authorized|Owned|Mine|Own)).*(get|find|load|fetch|read|retrieve|view|download|delete|remove|update|cancel|approve|reject)\w*(Id|Uuid|No|Number|Ref|Code)$
+          - focus-metavariable: $ID
+          - pattern-not-inside: |
+              $RET $M(..., Principal $P, ...) {...}
+          - pattern-not-inside: |
+              $RET $M(..., Authentication $P, ...) {...}
+          - pattern-not-inside: |
+              $RET $M(..., @AuthenticationPrincipal $T $P, ...) {...}
+          - pattern-not-inside: |
+              $RET $M(..., @CurrentUser $T $P, ...) {...}
+          - pattern-not-inside: |
+              @PreAuthorize(...) $RET $M(...) {...}
+          - pattern-not-inside: |
+              @PostAuthorize(...) $RET $M(...) {...}
+          - pattern-not-inside: |
+              @Secured(...) $RET $M(...) {...}
+          - pattern-not-inside: |
+              @RolesAllowed(...) $RET $M(...) {...}
+          - pattern-not-inside: |
+              $RET $M(...) {
+                ...
+                <... SecurityContextHolder.getContext() ...>;
+                ...
+              }
+          - pattern-not-inside: |
+              $RET $M(...) {
+                ...
+                <... $X.getUserPrincipal() ...>;
+                ...
+              }
+          - pattern-not-inside:
+              patterns:
+                - pattern: |
+                    $RET $M(...) {
+                      ...
+                      $O.$CHK(...);
+                      ...
+                    }
+                - metavariable-regex:
+                    metavariable: $CHK
+                    regex: (?i)^(authorize|checkAccess|hasAccess|canAccess|isOwner|verifyOwner|assertOwner|checkOwner|checkOwnership|validateOwner|assertCanAccess|checkPermission|hasPermission|ensureOwner|requireOwner)\w*$
+    pattern-sanitizers:
+      - pattern: $O.checkAccess(...)
+
+  - id: java-path-traversal
+    languages: [java]
+    mode: taint
+    severity: ERROR
+    message: >-
+      Path Traversal: untrusted input is used to build a file path, so '../' sequences can reach
+      files outside the intended directory. Strip the path with FilenameUtils.getName() or resolve
+      against a base directory and verify normalize().startsWith(base) before use.
+    metadata:
+      name: "Path Traversal"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-22: Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')"
+      owasp: "A01:2021 - Broken Access Control"
+    pattern-sources:
+      - pattern: $REQ.getParameter(...)
+      - pattern: $REQ.getParameterValues(...)
+      - pattern: $REQ.getParameterMap()
+      - pattern: $REQ.getHeader(...)
+      - pattern: $REQ.getQueryString()
+      - pattern: $REQ.getPathInfo()
+      - pattern: $REQ.getCookies()
+      - pattern: $REQ.getReader()
+      - pattern: $REQ.getInputStream()
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $RET $M(..., @$ANN $TYPE $SRC, ...) {...}
+              - pattern-inside: |
+                  $RET $M(..., @$ANN(...) $TYPE $SRC, ...) {...}
+          - metavariable-regex:
+              metavariable: $ANN
+              regex: ^(RequestParam|PathVariable|RequestHeader|CookieValue|RequestPart|MatrixVariable|RequestBody|ModelAttribute|QueryParam|PathParam|FormParam|HeaderParam|CookieParam|BeanParam)$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(?!(int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|UUID|BigDecimal|BigInteger|Pageable|HttpServletRequest|HttpServletResponse|Model|Principal)$)
+          - focus-metavariable: $SRC
+      - pattern: (MultipartFile $F).getOriginalFilename()
+      - pattern: $PART.getSubmittedFileName()
+    pattern-sinks:
+      - pattern: new File($P, ...)
+      - pattern: new File(..., $P)
+      - pattern: new FileInputStream($P)
+      - pattern: new FileOutputStream($P, ...)
+      - pattern: new FileReader($P)
+      - pattern: new FileWriter($P, ...)
+      - pattern: new RandomAccessFile($P, ...)
+      - pattern: new FileSystemResource($P)
+      - pattern: new ClassPathResource($P)
+      - pattern: Paths.get($P, ...)
+      - pattern: Path.of($P, ...)
+      - pattern: Files.readAllBytes($P)
+      - pattern: Files.readAllLines($P, ...)
+      - pattern: Files.readString($P, ...)
+      - pattern: Files.newInputStream($P, ...)
+      - pattern: Files.newOutputStream($P, ...)
+      - pattern: Files.write($P, ...)
+      - pattern: Files.delete($P)
+      - pattern: Files.deleteIfExists($P)
+      - pattern: Files.copy($A, $P, ...)
+    pattern-sanitizers:
+      - pattern: Integer.parseInt(...)
+      - pattern: Integer.valueOf(...)
+      - pattern: Long.parseLong(...)
+      - pattern: Long.valueOf(...)
+      - pattern: Double.parseDouble(...)
+      - pattern: Boolean.parseBoolean(...)
+      - pattern: UUID.fromString(...)
+      - pattern: new BigDecimal(...)
+      - pattern: FilenameUtils.getName(...)
+      - pattern: FilenameUtils.getBaseName(...)
+      - pattern: StringUtils.cleanPath(...)
+
+  - id: java-open-redirect
+    languages: [java]
+    mode: taint
+    severity: WARNING
+    message: >-
+      Open Redirect: the redirect target comes from the request. Attackers can use it for phishing.
+      Only redirect to relative paths or to hosts in an allow-list.
+    metadata:
+      name: "Open Redirect"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-601: URL Redirection to Untrusted Site ('Open Redirect')"
+      owasp: "A01:2021 - Broken Access Control"
+    pattern-sources:
+      - pattern: $REQ.getParameter(...)
+      - pattern: $REQ.getParameterValues(...)
+      - pattern: $REQ.getParameterMap()
+      - pattern: $REQ.getHeader(...)
+      - pattern: $REQ.getQueryString()
+      - pattern: $REQ.getPathInfo()
+      - pattern: $REQ.getCookies()
+      - pattern: $REQ.getReader()
+      - pattern: $REQ.getInputStream()
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $RET $M(..., @$ANN $TYPE $SRC, ...) {...}
+              - pattern-inside: |
+                  $RET $M(..., @$ANN(...) $TYPE $SRC, ...) {...}
+          - metavariable-regex:
+              metavariable: $ANN
+              regex: ^(RequestParam|PathVariable|RequestHeader|CookieValue|RequestPart|MatrixVariable|RequestBody|ModelAttribute|QueryParam|PathParam|FormParam|HeaderParam|CookieParam|BeanParam)$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(?!(int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|UUID|BigDecimal|BigInteger|Pageable|HttpServletRequest|HttpServletResponse|Model|Principal)$)
+          - focus-metavariable: $SRC
+    pattern-sinks:
+      - pattern: $RES.sendRedirect($U)
+      - pattern: new RedirectView($U, ...)
+      - pattern: $RES.setHeader("Location", $U)
+      - pattern: $RES.addHeader("Location", $U)
+      - patterns:
+          - pattern: '"redirect:" + $U'
+          - focus-metavariable: $U
+    pattern-sanitizers:
+      - pattern: Integer.parseInt(...)
+      - pattern: Integer.valueOf(...)
+      - pattern: Long.parseLong(...)
+      - pattern: Long.valueOf(...)
+      - pattern: Double.parseDouble(...)
+      - pattern: Boolean.parseBoolean(...)
+      - pattern: UUID.fromString(...)
+      - pattern: new BigDecimal(...)
+
+  - id: java-spring-csrf-disabled
+    languages: [java]
+    severity: WARNING
+    message: >-
+      CSRF protection is disabled in Spring Security. Browser-based sessions are then exposed to
+      cross-site request forgery. Keep CSRF enabled (or use a stateless token scheme and make sure
+      cookies are not used for authentication).
+    metadata:
+      name: "Cross-Site Request Forgery (CSRF Protection Disabled)"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-352: Cross-Site Request Forgery (CSRF)"
+      owasp: "A01:2021 - Broken Access Control"
+    pattern-either:
+      - pattern: $H.csrf().disable()
+      - pattern: $H.csrf(AbstractHttpConfigurer::disable)
+      - pattern: $H.csrf($C -> $C.disable())
+      - pattern: $H.csrf(CsrfConfigurer::disable)
+
+  - id: java-cors-allow-all-origins
+    languages: [java]
+    severity: WARNING
+    message: >-
+      CORS allows every origin ('*'). Any website can then call this API from a victim's browser,
+      especially if credentials are allowed. List the specific trusted origins instead.
+    metadata:
+      name: "Permissive CORS Policy"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-942: Permissive Cross-domain Policy with Untrusted Domains"
+      owasp: "A05:2021 - Security Misconfiguration"
+    pattern-either:
+      - pattern: $R.allowedOrigins("*")
+      - pattern: $R.allowedOriginPatterns("*")
+      - pattern: $C.addAllowedOrigin("*")
+      - pattern: $C.addAllowedOriginPattern("*")
+      - pattern: $C.setAllowedOrigins(Arrays.asList("*"))
+      - pattern: $C.setAllowedOrigins(List.of("*"))
+      - pattern: $RES.setHeader("Access-Control-Allow-Origin", "*")
+      - pattern: $RES.addHeader("Access-Control-Allow-Origin", "*")
+
+  - id: java-cors-crossorigin-annotation-allow-all
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      @CrossOrigin without an explicit origin list (or with "*") allows every website to call this
+      endpoint from a victim's browser. Set origins to the specific trusted front-end URLs.
+    metadata:
+      name: "Permissive CORS Policy"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-942: Permissive Cross-domain Policy with Untrusted Domains"
+      owasp: "A05:2021 - Security Misconfiguration"
+    paths:
+      include:
+        - "*.java"
+    pattern-regex: '@CrossOrigin(?:(?!\s*\()|\s*\(\s*(?:origins\s*=\s*|value\s*=\s*)?\{?\s*"\*"\s*\}?\s*\))'
+
+  # ==========================================================================
+  # A03 / A04  MISSING INPUT VALIDATION
+  # ==========================================================================
+  - id: java-spring-requestbody-missing-validation
+    languages: [java]
+    severity: WARNING
+    message: >-
+      Missing input validation: @RequestBody is bound without @Valid / @Validated, so constraint
+      annotations (@NotNull, @Size, @Pattern ...) on the DTO are never enforced. Add @Valid and
+      define constraints on the DTO fields.
+    metadata:
+      name: "Missing Input Validation (@RequestBody Without @Valid)"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-20: Improper Input Validation"
+      owasp: "A03:2021 - Injection"
+    patterns:
+      - pattern: |
+          $RET $M(..., @RequestBody $TYPE $P, ...) {...}
+      - pattern-not: |
+          $RET $M(..., @Valid @RequestBody $TYPE $P, ...) {...}
+      - pattern-not: |
+          $RET $M(..., @Validated @RequestBody $TYPE $P, ...) {...}
+      - metavariable-regex:
+          metavariable: $TYPE
+          regex: ^(?!(String|byte\[\]|Resource|InputStream|MultipartFile|HttpEntity.*)$)
+      - focus-metavariable: $P
+
+  - id: java-missing-input-validation-unbounded-resource
+    languages: [java]
+    mode: taint
+    severity: WARNING
+    message: >-
+      Missing input validation: a client-controlled number or size controls an allocation, sleep
+      or page size without an upper bound. This allows resource exhaustion. Clamp it
+      (Math.min(size, MAX)) or validate with @Min/@Max before use.
+    metadata:
+      name: "Missing Input Validation (Uncontrolled Resource Consumption)"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-770: Allocation of Resources Without Limits or Throttling"
+      owasp: "A04:2021 - Insecure Design"
+    pattern-sources:
+      - pattern: $REQ.getParameter(...)
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $RET $M(..., @$ANN $TYPE $SRC, ...) {...}
+              - pattern-inside: |
+                  $RET $M(..., @$ANN(...) $TYPE $SRC, ...) {...}
+          - metavariable-regex:
+              metavariable: $ANN
+              regex: ^(RequestParam|PathVariable|QueryParam|PathParam|RequestBody)$
+          - focus-metavariable: $SRC
+    pattern-sinks:
+      - pattern: PageRequest.of($PAGE, $SIZE, ...)
+      - patterns:
+          - pattern: new byte[$N]
+          - focus-metavariable: $N
+      - patterns:
+          - pattern: new char[$N]
+          - focus-metavariable: $N
+      - patterns:
+          - pattern: Thread.sleep($N)
+          - focus-metavariable: $N
+      - pattern: Collections.nCopies($N, ...)
+      - pattern: StringUtils.repeat($S, $N)
+    pattern-sanitizers:
+      - pattern: Math.min(...)
+      - pattern: Math.max(...)
+      - pattern: Math.clamp(...)
+
+  - id: java-missing-input-validation-unsafe-reflection
+    languages: [java]
+    mode: taint
+    severity: ERROR
+    message: >-
+      Unsafe Reflection: a class or method name comes straight from the request. Attackers can
+      instantiate arbitrary classes. Map the input to an allow-list of known classes/handlers.
+    metadata:
+      name: "Unsafe Reflection (Missing Input Validation)"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-470: Use of Externally-Controlled Input to Select Classes or Code ('Unsafe Reflection')"
+      owasp: "A03:2021 - Injection"
+    pattern-sources:
+      - pattern: $REQ.getParameter(...)
+      - pattern: $REQ.getParameterValues(...)
+      - pattern: $REQ.getParameterMap()
+      - pattern: $REQ.getHeader(...)
+      - pattern: $REQ.getQueryString()
+      - pattern: $REQ.getPathInfo()
+      - pattern: $REQ.getCookies()
+      - pattern: $REQ.getReader()
+      - pattern: $REQ.getInputStream()
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $RET $M(..., @$ANN $TYPE $SRC, ...) {...}
+              - pattern-inside: |
+                  $RET $M(..., @$ANN(...) $TYPE $SRC, ...) {...}
+          - metavariable-regex:
+              metavariable: $ANN
+              regex: ^(RequestParam|PathVariable|RequestHeader|CookieValue|RequestPart|MatrixVariable|RequestBody|ModelAttribute|QueryParam|PathParam|FormParam|HeaderParam|CookieParam|BeanParam)$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(?!(int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|UUID|BigDecimal|BigInteger|Pageable|HttpServletRequest|HttpServletResponse|Model|Principal)$)
+          - focus-metavariable: $SRC
+    pattern-sinks:
+      - pattern: Class.forName($X, ...)
+      - pattern: $L.loadClass($X, ...)
+      - pattern: $C.getMethod($X, ...)
+      - pattern: $C.getDeclaredMethod($X, ...)
+      - pattern: $C.getField($X)
+      - pattern: $C.getDeclaredField($X)
+
+  - id: java-missing-input-validation-regex-dos
+    languages: [java]
+    mode: taint
+    severity: WARNING
+    message: >-
+      Regular-expression Denial of Service: a client-controlled string is compiled as a regex.
+      Never build patterns from user input; use Pattern.quote() for literal text and enforce
+      a maximum input length.
+    metadata:
+      name: "Regular Expression Denial of Service (ReDoS)"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-1333: Inefficient Regular Expression Complexity"
+      owasp: "A04:2021 - Insecure Design"
+    pattern-sources:
+      - pattern: $REQ.getParameter(...)
+      - pattern: $REQ.getParameterValues(...)
+      - pattern: $REQ.getParameterMap()
+      - pattern: $REQ.getHeader(...)
+      - pattern: $REQ.getQueryString()
+      - pattern: $REQ.getPathInfo()
+      - pattern: $REQ.getCookies()
+      - pattern: $REQ.getReader()
+      - pattern: $REQ.getInputStream()
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $RET $M(..., @$ANN $TYPE $SRC, ...) {...}
+              - pattern-inside: |
+                  $RET $M(..., @$ANN(...) $TYPE $SRC, ...) {...}
+          - metavariable-regex:
+              metavariable: $ANN
+              regex: ^(RequestParam|PathVariable|RequestHeader|CookieValue|RequestPart|MatrixVariable|RequestBody|ModelAttribute|QueryParam|PathParam|FormParam|HeaderParam|CookieParam|BeanParam)$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(?!(int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|UUID|BigDecimal|BigInteger|Pageable|HttpServletRequest|HttpServletResponse|Model|Principal)$)
+          - focus-metavariable: $SRC
+    pattern-sinks:
+      - pattern: Pattern.compile($X, ...)
+      - pattern: Pattern.matches($X, ...)
+      - pattern: $S.matches($X)
+      - pattern: $S.replaceAll($X, ...)
+      - pattern: $S.split($X)
+    pattern-sanitizers:
+      - pattern: Pattern.quote(...)
+
+  - id: java-unrestricted-file-upload
+    languages: [java]
+    severity: WARNING
+    message: >-
+      Unrestricted File Upload: the uploaded file is stored without checking its type/extension.
+      Validate the extension and content type against an allow-list, generate a server-side file
+      name, and store uploads outside the web root.
+    metadata:
+      name: "Unrestricted File Upload"
+      category: security
+      language: java
+      confidence: LOW
+      cwe: "CWE-434: Unrestricted Upload of File with Dangerous Type"
+      owasp: "A04:2021 - Insecure Design"
+    patterns:
+      - pattern-either:
+          - pattern: $F.transferTo(...)
+          - pattern: Files.copy($F.getInputStream(), ...)
+      - pattern-inside: |
+          $RET $M(..., MultipartFile $F, ...) {...}
+      - pattern-not-inside: |
+          $RET $M(..., MultipartFile $F, ...) {
+            ...
+            <... $F.getContentType() ...>;
+            ...
+          }
+      - pattern-not-inside: |
+          $RET $M(..., MultipartFile $F, ...) {
+            ...
+            <... FilenameUtils.getExtension(...) ...>;
+            ...
+          }
+
+  # ==========================================================================
+  # A02:2021 CRYPTOGRAPHIC FAILURES
+  # ==========================================================================
+  - id: java-weak-hash-algorithm
+    languages: [java]
+    severity: WARNING
+    message: >-
+      Weak hash algorithm (MD2/MD4/MD5/SHA-1) is broken for security purposes. Use SHA-256 or
+      stronger for integrity, and bcrypt / scrypt / Argon2 / PBKDF2 for passwords.
+    metadata:
+      name: "Weak Hash Algorithm"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-328: Use of Weak Hash"
+      owasp: "A02:2021 - Cryptographic Failures"
+    pattern-either:
+      - patterns:
+          - pattern: MessageDigest.getInstance($ALG, ...)
+          - metavariable-regex:
+              metavariable: $ALG
+              regex: (?i)^"(MD2|MD4|MD5|SHA-?1|SHA1)"$
+      - pattern: DigestUtils.md5Hex(...)
+      - pattern: DigestUtils.md5(...)
+      - pattern: DigestUtils.md2Hex(...)
+      - pattern: DigestUtils.sha1Hex(...)
+      - pattern: DigestUtils.sha1(...)
+      - pattern: DigestUtils.shaHex(...)
+      - pattern: DigestUtils.getMd5Digest()
+      - pattern: DigestUtils.getSha1Digest()
+      - pattern: Hashing.md5()
+      - pattern: Hashing.sha1()
+
+  - id: java-weak-cipher-algorithm
+    languages: [java]
+    severity: ERROR
+    message: >-
+      Weak or insecure cipher (DES, 3DES, RC2, RC4, Blowfish, or AES in ECB mode / default AES which
+      is ECB). Use AES-GCM ("AES/GCM/NoPadding") with a random 12-byte IV per message.
+    metadata:
+      name: "Weak Cryptographic Algorithm"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      owasp: "A02:2021 - Cryptographic Failures"
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern-either:
+                  - pattern: Cipher.getInstance($ALG, ...)
+                  - pattern: KeyGenerator.getInstance($ALG, ...)
+                  - pattern: SecretKeyFactory.getInstance($ALG, ...)
+                  - pattern: new SecretKeySpec($K, $ALG)
+              - metavariable-regex:
+                  metavariable: $ALG
+                  regex: (?i)^"((DES|DESede|TripleDES|3DES|RC2|RC4|ARCFOUR|Blowfish|IDEA)(/.*)?|AES/ECB/.*|PBEWithMD5AndDES|PBEWithMD5AndTripleDES)"$
+          - patterns:
+              - pattern: Cipher.getInstance($ALG, ...)
+              - metavariable-regex:
+                  metavariable: $ALG
+                  regex: ^"AES"$
+
+  - id: java-insecure-random-for-security
+    languages: [java]
+    severity: WARNING
+    message: >-
+      java.util.Random / Math.random() are predictable and must not generate tokens, passwords,
+      OTPs or keys. Use java.security.SecureRandom.
+    metadata:
+      name: "Insecure Random Number Generator"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-338: Use of Cryptographically Weak Pseudo-Random Number Generator (PRNG)"
+      owasp: "A02:2021 - Cryptographic Failures"
+    patterns:
+      - pattern-either:
+          - pattern: $T $VAR = <... new Random(...) ...>;
+          - pattern: $T $VAR = <... Math.random() ...>;
+          - pattern: $T $VAR = <... ThreadLocalRandom.current() ...>;
+          - pattern: $VAR = <... new Random(...) ...>;
+          - pattern: $VAR = <... Math.random() ...>;
+          - pattern: $VAR = <... ThreadLocalRandom.current() ...>;
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: (?i).*(token|otp|password|passwd|secret|session|nonce|salt|apikey|csrf|pin|reset|auth|verification|captcha).*
+
+  - id: java-insecure-tls-validation
+    languages: [java]
+    severity: ERROR
+    message: >-
+      TLS certificate or host-name validation is disabled, enabling man-in-the-middle attacks. Use
+      the default trust store and the default host-name verifier.
+    metadata:
+      name: "Improper Certificate Validation"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-295: Improper Certificate Validation"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+    pattern-either:
+      - pattern: new NoopHostnameVerifier()
+      - pattern: NoopHostnameVerifier.INSTANCE
+      - pattern: SSLConnectionSocketFactory.ALLOW_ALL_HOSTNAME_VERIFIER
+      - pattern: SSLSocketFactory.ALLOW_ALL_HOSTNAME_VERIFIER
+      - pattern: $C.setHostnameVerifier(($H, $S) -> true)
+      - pattern: HttpsURLConnection.setDefaultHostnameVerifier(($H, $S) -> true)
+      - pattern: TrustAllStrategy.INSTANCE
+      - pattern: new TrustSelfSignedStrategy()
+      - pattern: |
+          void checkServerTrusted(...) {}
+      - pattern: |
+          void checkClientTrusted(...) {}
+      - pattern: |
+          boolean verify(...) { return true; }
+
+  - id: java-insecure-protocol-version
+    languages: [java]
+    severity: WARNING
+    message: >-
+      Obsolete SSL/TLS protocol requested (SSL, SSLv3, TLSv1, TLSv1.1). Use "TLSv1.2" or "TLSv1.3".
+    metadata:
+      name: "Insecure TLS Protocol Version"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-326: Inadequate Encryption Strength"
+      owasp: "A02:2021 - Cryptographic Failures"
+    patterns:
+      - pattern: SSLContext.getInstance($P, ...)
+      - metavariable-regex:
+          metavariable: $P
+          regex: ^"(SSL|SSLv2|SSLv3|TLS|TLSv1|TLSv1\.1)"$
+
+  - id: java-plaintext-password-encoder
+    languages: [java]
+    severity: ERROR
+    message: >-
+      NoOpPasswordEncoder stores passwords in plain text. Use BCryptPasswordEncoder,
+      Argon2PasswordEncoder or DelegatingPasswordEncoder.
+    metadata:
+      name: "Plaintext Password Storage"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-256: Plaintext Storage of a Password"
+      owasp: "A02:2021 - Cryptographic Failures"
+    pattern-either:
+      - pattern: NoOpPasswordEncoder.getInstance()
+      - pattern: new PlaintextPasswordEncoder()
+
+  - id: java-static-iv-or-key
+    languages: [java]
+    severity: ERROR
+    message: >-
+      A cryptographic key or IV is derived from a string constant in the source code. Anyone with
+      the code can decrypt the data. Load keys from a key store / secrets manager and generate a
+      fresh random IV for every encryption.
+    metadata:
+      name: "Hardcoded Cryptographic Key / Static IV"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-321: Use of Hard-coded Cryptographic Key"
+      owasp: "A02:2021 - Cryptographic Failures"
+    pattern-either:
+      - pattern: new SecretKeySpec("...".getBytes(...), ...)
+      - pattern: new SecretKeySpec("...".toCharArray(), ...)
+      - pattern: new IvParameterSpec("...".getBytes(...))
+      - pattern: new GCMParameterSpec($L, "...".getBytes(...))
+      - pattern: new PBEKeySpec("...".toCharArray(), ...)
+
+  # ==========================================================================
+  # A07:2021 IDENTIFICATION AND AUTHENTICATION FAILURES  -  HARDCODED SECRETS
+  # ==========================================================================
+  - id: java-hardcoded-credentials
+    languages: [java]
+    severity: ERROR
+    message: >-
+      Hardcoded credential: a password, secret, token or key is assigned a literal value in source
+      code. Move it to environment variables or a secrets manager (Vault, AWS Secrets Manager) and
+      rotate the exposed value.
+    metadata:
+      name: "Hardcoded Credentials"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+    pattern-either:
+      # Tier A: password-like names, any literal of 4+ characters
+      - patterns:
+          - pattern-either:
+              - pattern: String $VAR = $VAL;
+              - pattern: $VAR = $VAL;
+          - metavariable-regex:
+              metavariable: $VAR
+              regex: (?i)^(?!.*(name|param|header|attr|attribute|field|label|prop|property|path|type|claim|prefix|url|uri|expir\w*|ttl|length|size|regex|pattern|format|message|msg|text|author|authority|id)$).*(password|passwd|pwd|passphrase|secret|privatekey|private_key).*$
+          - metavariable-regex:
+              metavariable: $VAL
+              regex: ^"(?!\$\{|\{\{|<|%|\?|:)[^"\s]{4,}"$
+      # Tier B: token / key names, the literal must look like a key (8+ chars containing a digit)
+      - patterns:
+          - pattern-either:
+              - pattern: String $VAR = $VAL;
+              - pattern: $VAR = $VAL;
+          - metavariable-regex:
+              metavariable: $VAR
+              regex: (?i)^(?!.*(name|param|header|attr|attribute|field|label|prop|property|path|type|claim|prefix|url|uri|expir\w*|ttl|length|size|regex|pattern|format|message|msg|text|author|authority|id)$).*(token|apikey|api_key|accesskey|access_key|credential|authkey|auth_key|bearer).*$
+          - metavariable-regex:
+              metavariable: $VAL
+              regex: ^"(?!\$\{|\{\{|<|%|\?|:)(?=[^"\s]*\d)[^"\s]{8,}"$
+
+  - id: java-hardcoded-jdbc-or-client-credentials
+    languages: [java]
+    severity: ERROR
+    message: >-
+      Hardcoded credentials passed to a database, HTTP or JWT API. Read them from configuration
+      outside the source tree (environment variables, vault) instead.
+    metadata:
+      name: "Hardcoded Credentials"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+    pattern-either:
+      - pattern: DriverManager.getConnection($URL, "...", "...")
+      - pattern: DriverManager.getConnection($URL, $USER, "...")
+      - pattern: $DS.setPassword("...")
+      - pattern: $DS.setUsername("...")
+      - pattern: $B.password("...")
+      - pattern: $REQ.addHeader("Authorization", "Basic ...")
+      - pattern: $REQ.setHeader("Authorization", "Basic ...")
+      - pattern: $REQ.addHeader("Authorization", "Bearer ...")
+      - pattern: $REQ.setHeader("Authorization", "Bearer ...")
+      - pattern: new UsernamePasswordCredentials("...", "...")
+      - pattern: Algorithm.HMAC256("...")
+      - pattern: Algorithm.HMAC384("...")
+      - pattern: Algorithm.HMAC512("...")
+      - pattern: $J.setSigningKey("...")
+      - pattern: $J.signWith($ALG, "...")
+      - pattern: $KS.load($IN, "...".toCharArray())
+
+  - id: java-hardcoded-secret-token-shape
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      A string that looks like a real secret (cloud key, private key, access token or
+      credentials in a URL) is committed to source. Revoke it, remove it from history and
+      load it from a secrets manager.
+    metadata:
+      name: "Hardcoded Secret"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+    paths:
+      include:
+        - "*.java"
+        - "*.properties"
+    pattern-regex: (?:AKIA[0-9A-Z]{16}|-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----|xox[baprs]-[0-9A-Za-z-]{10,}|gh[pousr]_[A-Za-z0-9]{36,}|AIza[0-9A-Za-z_\-]{35}|sk_live_[0-9A-Za-z]{20,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|[a-z][a-z0-9+.-]*://[^/\s:@"']+:[^/\s:@"'$\{]{3,}@[^/\s"']+)
+
+  # ==========================================================================
+  # A05:2021 SECURITY MISCONFIGURATION / A08:2021 INTEGRITY FAILURES
+  # ==========================================================================
+  - id: java-xxe-xml-parser
+    languages: [java]
+    severity: ERROR
+    message: >-
+      XML External Entity (XXE): the XML parser factory is created without disabling DTDs/external
+      entities. Call setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+      (or disable external general/parameter entities and set ACCESS_EXTERNAL_DTD to "").
+    metadata:
+      name: "XML External Entity (XXE) Injection"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-611: Improper Restriction of XML External Entity Reference"
+      owasp: "A05:2021 - Security Misconfiguration"
+    patterns:
+      - pattern-either:
+          - pattern: $F = DocumentBuilderFactory.newInstance();
+          - pattern: $F = SAXParserFactory.newInstance();
+          - pattern: $F = XMLInputFactory.newInstance();
+          - pattern: $F = XMLInputFactory.newFactory();
+          - pattern: $F = TransformerFactory.newInstance();
+          - pattern: $F = SchemaFactory.newInstance(...);
+          - pattern: $F = XMLReaderFactory.createXMLReader();
+      - pattern-not-inside: |
+          $T $M(...) {
+            ...
+            $F.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            ...
+          }
+      - pattern-not-inside: |
+          $T $M(...) {
+            ...
+            $F.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            ...
+          }
+      - pattern-not-inside: |
+          $T $M(...) {
+            ...
+            $F.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+            ...
+          }
+      - pattern-not-inside: |
+          $T $M(...) {
+            ...
+            $F.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+            ...
+          }
+      - pattern-not-inside: |
+          $T $M(...) {
+            ...
+            $F.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+            ...
+          }
+      - pattern-not-inside: |
+          $T $M(...) {
+            ...
+            $F.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+            ...
+          }
+
+  - id: java-insecure-deserialization
+    languages: [java]
+    severity: WARNING
+    message: >-
+      Insecure Deserialization: deserialising data with ObjectInputStream, XMLDecoder, XStream,
+      default-typed Jackson or a default SnakeYAML constructor can execute attacker-chosen code.
+      Use JSON with explicit types, or add an ObjectInputFilter / SafeConstructor allow-list.
+    metadata:
+      name: "Insecure Deserialization"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-502: Deserialization of Untrusted Data"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+    pattern-either:
+      - pattern: new ObjectInputStream(...)
+      - pattern: new XMLDecoder(...)
+      - pattern: $M.enableDefaultTyping(...)
+      - pattern: $M.activateDefaultTyping(...)
+      - pattern: new Yaml().load(...)
+      - pattern: new Yaml().loadAs(...)
+      - pattern: (XStream $X).fromXML(...)
+
+  - id: java-insecure-deserialization-tainted
+    languages: [java]
+    mode: taint
+    severity: ERROR
+    message: >-
+      Insecure Deserialization: request data is deserialised with a polymorphic deserialiser,
+      allowing remote code execution through gadget chains. Never deserialise untrusted
+      binary/XML/YAML objects; use JSON bound to explicit DTO types.
+    metadata:
+      name: "Insecure Deserialization"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-502: Deserialization of Untrusted Data"
+      owasp: "A08:2021 - Software and Data Integrity Failures"
+    pattern-sources:
+      - pattern: $REQ.getParameter(...)
+      - pattern: $REQ.getParameterValues(...)
+      - pattern: $REQ.getParameterMap()
+      - pattern: $REQ.getHeader(...)
+      - pattern: $REQ.getQueryString()
+      - pattern: $REQ.getPathInfo()
+      - pattern: $REQ.getCookies()
+      - pattern: $REQ.getReader()
+      - pattern: $REQ.getInputStream()
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $RET $M(..., @$ANN $TYPE $SRC, ...) {...}
+              - pattern-inside: |
+                  $RET $M(..., @$ANN(...) $TYPE $SRC, ...) {...}
+          - metavariable-regex:
+              metavariable: $ANN
+              regex: ^(RequestParam|PathVariable|RequestHeader|CookieValue|RequestPart|MatrixVariable|RequestBody|ModelAttribute|QueryParam|PathParam|FormParam|HeaderParam|CookieParam|BeanParam)$
+          - metavariable-regex:
+              metavariable: $TYPE
+              regex: ^(?!(int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|UUID|BigDecimal|BigInteger|Pageable|HttpServletRequest|HttpServletResponse|Model|Principal)$)
+          - focus-metavariable: $SRC
+    pattern-sinks:
+      - pattern: new ObjectInputStream($X)
+      - pattern: new XMLDecoder($X)
+      - pattern: (Yaml $Y).load($X)
+      - pattern: (XStream $S).fromXML($X)
+
+  - id: java-cookie-missing-secure-flag
+    languages: [java]
+    severity: WARNING
+    message: >-
+      Cookie created without the Secure flag, so browsers may send it over plain HTTP. Call
+      cookie.setSecure(true).
+    metadata:
+      name: "Cookie Without Secure Flag"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-614: Sensitive Cookie in HTTPS Session Without 'Secure' Attribute"
+      owasp: "A05:2021 - Security Misconfiguration"
+    patterns:
+      - pattern: $C = new Cookie(...);
+      - pattern-not-inside: |
+          $T $M(...) {
+            ...
+            $C.setSecure(true);
+            ...
+          }
+
+  - id: java-cookie-missing-httponly-flag
+    languages: [java]
+    severity: WARNING
+    message: >-
+      Cookie created without the HttpOnly flag, so JavaScript (and any XSS payload) can read it.
+      Call cookie.setHttpOnly(true).
+    metadata:
+      name: "Cookie Without HttpOnly Flag"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-1004: Sensitive Cookie Without 'HttpOnly' Flag"
+      owasp: "A05:2021 - Security Misconfiguration"
+    patterns:
+      - pattern: $C = new Cookie(...);
+      - pattern-not-inside: |
+          $T $M(...) {
+            ...
+            $C.setHttpOnly(true);
+            ...
+          }
+
+  - id: java-spring-security-permit-all-any-request
+    languages: [java]
+    severity: WARNING
+    message: >-
+      Every request is permitted without authentication ('anyRequest().permitAll()'). Restrict
+      access with authenticated() / hasRole() and only permit the specific public endpoints.
+    metadata:
+      name: "Missing Authentication (permitAll on All Requests)"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-306: Missing Authentication for Critical Function"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+    pattern-either:
+      - pattern: $A.anyRequest().permitAll()
+      - pattern: $A.requestMatchers("/**").permitAll()
+      - pattern: $A.antMatchers("/**").permitAll()

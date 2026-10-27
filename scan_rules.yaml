@@ -1,0 +1,61 @@
+# ─────────────────────────────────────────────────────────────
+# FILE ROUTING - every file belongs to exactly one analysis
+#   source     -> Semgrep (+ AI review of its findings)          -> Code Security Report
+#   dockerfile -> Trivy misconfig + Hadolint                      -> Code Security Report
+#   manifest   -> Trivy SCA only (package.json, lock files ...)   -> Dependency (SCA) Report
+#   config     -> Gitleaks only (.env, appsettings.json, keys)    -> Code Security Report (real secrets only)
+#   ignore     -> minified/generated/binary/template/too big
+# Defaults are built in; list only what you want to change.
+# ─────────────────────────────────────────────────────────────
+filters:
+  exclude_dirs: [node_modules, target, build, dist, coverage, vendor, venv, .venv, .git, __pycache__,
+                 .scanner_cache, .scanner_data, reports, bin, obj, packages, .vs, .idea, .next, out]
+  max_file_kb: 1500          # bigger source files are skipped (usually generated bundles)
+  skip_generated: true       # files whose header says auto-generated / do not edit
+  # manifests: [package.json, package-lock.json, ...]      # replace the built-in manifest list
+  # manifest_patterns: ["*.csproj", "*.sln"]
+  # config_patterns: [".env", ".env.*", "appsettings*.json", "web.config", "*.pem", "*.key"]
+  # template_patterns: ["*.example", "*.sample", "*.template"]     # never scanned for secrets
+  # skip_globs: ["*.min.js", "*.map", "*.png"]
+  # dockerfile_patterns: ["dockerfile", "dockerfile.*", "dockerfile-*", "*.dockerfile", "containerfile"]
+
+semgrep:
+  enabled: true
+  include_extensions: [.js, .jsx, .ts, .tsx, .vue, .cs, .java, .esql]
+  # Registry packs are chosen by the languages found. Uncomment to pin them ([] = only your rules/*).
+  # registry_packs: [p/owasp-top-ten, p/security-audit, p/command-injection, p/javascript]
+  # jobs: 4                   # parallel Semgrep workers (default: half of the CPU cores)
+  # max_target_bytes: 2000000
+  # rule_timeout: 30          # seconds per rule per file
+  exclude_filenames: [package-lock.json, yarn.lock, pnpm-lock.yaml, package.json, composer.lock, Gemfile.lock, poetry.lock]
+
+trivy:
+  enabled: true
+  misconfig:
+    enabled: true
+    target_filenames: [Dockerfile, dockerfile]
+    search_dirs: [.]
+  sca:
+    enabled: true
+    scan_target: .
+    ignore_unfixed: false     # true = hide advisories that have no fixed version yet
+    severity_filter: [CRITICAL, HIGH, MEDIUM, LOW]
+  sbom:
+    enabled: true
+    format: spdx-json
+    output_dir: ./reports/sbom
+
+ai_review:
+  enabled: true
+  review_severities: [CRITICAL, HIGH]
+
+report:
+  include_severities: [CRITICAL, HIGH, MEDIUM, LOW]
+  exclude_severities: [INFO]
+
+# Semgrep rules whose findings are accepted without the AI (specific, low false-positive rules only)
+whitelist:
+  - detected-aws
+  - detected-private-key
+  - private-key
+deduplicate: true
