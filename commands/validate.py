@@ -27,14 +27,13 @@ from html import escape as html_escape
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import yaml
 
 from ai_validator import AIValidator
 from database import DatabaseManager
 from engines.semgrep_engine import SemgrepEngine
 from resource_governor import ResourceGovernor
 from triage import lane_of
-from utils import load_scan_rules, load_excludes
+from utils import load_excludes
 
 logger = logging.getLogger(__name__)
 
@@ -160,12 +159,8 @@ def _targets(args) -> Tuple[List[str], List[str]]:
 
 
 def cmd_validate(args, config: Dict):
-    load_scan_rules("scan_rules.yaml")
     load_excludes(config)
-    try:
-        semgrep_cfg = (yaml.safe_load(Path("scan_rules.yaml").read_text(encoding="utf-8")) or {}).get("semgrep") or {}
-    except Exception:
-        semgrep_cfg = {}
+    semgrep_cfg = config.get("semgrep") or {}
     db = DatabaseManager(config["database"]["path"])
 
     ids, files = _targets(args)

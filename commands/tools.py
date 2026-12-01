@@ -97,22 +97,68 @@ def run_checks(config: Dict) -> List[Tuple[str, str, str]]:
     # ── Rules
     rule_total = 0
     for lang in ("java", "javascript", "vue", "csharp", "esql"):
-        f = Path("rules") / lang / "custom.yml"
-        if not f.exists():
-            add(WARN, f"rules/{lang}/custom.yml", "missing (no custom rules for this language)")
+        files = sorted((Path("rules") / lang).glob("*.yml"))
+        if not files:
+            add(WARN, f"rules/{lang}/", "missing (no custom rules for this language)")
             continue
         try:
-            n = len((yaml.safe_load(f.read_text(encoding="utf-8")) or {}).get("rules") or [])
+            n = sum(len((yaml.safe_load(f.read_text(encoding="utf-8")) or {}).get("rules") or []) for f in files)
             rule_total += n
-            add(OK if n else WARN, f"rules/{lang}/custom.yml", f"{n} rules")
+            add(OK if n else WARN, f"rules/{lang}/", f"{n} rules in {', '.join(f.name for f in files)}")
         except Exception as e:
-            add(FAIL, f"rules/{lang}/custom.yml", f"invalid YAML: {str(e)[:80]}")
+            add(FAIL, f"rules/{lang}/", f"invalid YAML: {str(e)[:80]}")
+
+    # ── saved Semgrep registry packs
+    try:
+        import time as _t
+        from engines.semgrep_engine import all_default_packs, registry_pack_file
+        packs = list((config.get("semgrep") or {}).get("registry_packs") or all_default_packs())
+        saved = [registry_pack_file(p) for p in packs if registry_pack_file(p).is_file()]
+        if saved:
+            age = (_t.time() - min(f.stat().st_mtime for f in saved)) / 86400
+            add(OK if len(saved) == len(packs) and age < 90 else WARN, "Semgrep registry packs",
+                f"{len(saved)}/{len(packs)} saved locally, oldest {age:.0f} days"
+                + ("" if age < 90 else " - run `python main.py update-rules`"))
+        else:
+            add(WARN, "Semgrep registry packs", "downloaded on every scan - run `python main.py update-rules` once")
+    except Exception as e:
+        add(WARN, "Semgrep registry packs", f"check failed: {e}")
+
+    # ── .jar / .war / .bar scanning
+    try:
+        from jar_decompiler import find_java, find_cfr, trivy_cache_dir
+        jcfg = (config.get("semgrep") or {}).get("jar_decompile") or {}
+        java, cfr = find_java(jcfg), find_cfr(jcfg)
+        add(OK if java else WARN, "Java runtime (jar decompiler)",
+            java or "not found - own-code .jar classes are not decompiled (install the update package)")
+        add(OK if cfr else WARN, "CFR decompiler", cfr or "tools/cfr.jar missing - own-code .jar classes are not decompiled")
+        jdb = trivy_cache_dir(config) / "java-db" / "trivy-java.db"
+        add(OK if jdb.is_file() else WARN, "Trivy Java DB",
+            f"{jdb.stat().st_size / 1e9:.1f} GB" if jdb.is_file() else
+            f"missing ({jdb.parent}) - CVEs of libraries inside .jar files are not checked")
+    except Exception as e:
+        add(WARN, "jar scanning", f"check failed: {e}")
+
+    # ── archives, second decompiler, bytecode scanner, .NET decompiler
+    try:
+        from jar_decompiler import find_vineflower
+        from archive_unpack import find_7z
+        from bytecode_scan import find_lib
+        import dotnet_scan
+        vf, sz, sb, ils = find_vineflower({}), find_7z({}), find_lib(config.get("spotbugs") or {}), dotnet_scan.find_ilspy({})
+        add(OK if sz else WARN, "7-Zip (.rar / .7z / .zip targets)", sz or "missing - only .zip / .tar / .jar can be opened")
+        add(OK if vf else WARN, "Vineflower (2nd Java decompiler)", vf or "tools/vineflower.jar missing - CFR alone is used")
+        add(OK if sb else WARN, "SpotBugs + FindSecBugs (Java bytecode)", str(sb) if sb else "tools/spotbugs missing - jars are not analysed at bytecode level")
+        add(OK if ils else WARN, "ILSpy (.NET decompiler)", ils or "tools/ilspy missing - .dll code is not decompiled (strings only)")
+        add(OK if dotnet_scan.HAVE_DNFILE else WARN, "dnfile (.NET metadata)", "installed" if dotnet_scan.HAVE_DNFILE else "python package dnfile missing - .dll files are not analysed")
+    except Exception as e:
+        add(WARN, "archive / decompiler tools", f"check failed: {e}")
 
     # ── Ollama / AI
     llm = config.get("llm") or {}
     url = str(llm.get("url", "http://localhost:11434/api/chat"))
     base = re.sub(r"/api/(chat|generate)$", "", url.rstrip("/"))
-    ai_on = bool((config.get("ai_mode") or {}).get("finding_reviewer") or (config.get("ai_mode") or {}).get("vulnerability_finder"))
+    ai_on = bool((config.get("ai_mode") or {}).get("finding_reviewer"))
     tags = _http_json(base + "/api/tags")
     if tags is None:
         add(FAIL if ai_on else WARN, "Ollama", f"not reachable at {base}. Start it: `ollama serve` (or scan with --no-ai)")
@@ -135,9 +181,20 @@ def run_checks(config: Dict) -> List[Tuple[str, str, str]]:
             add(WARN, "llm.max_workers", f"{workers} parallel requests - >2 rarely helps one local GPU and adds heat")
         if int(llm.get("num_ctx", 8192)) > 16384:
             add(WARN, "llm.num_ctx", f"{llm.get('num_ctx')} tokens uses a lot of VRAM; 8192-12288 is usually enough")
-        for k, want in (("OLLAMA_FLASH_ATTENTION", "1"), ("OLLAMA_KV_CACHE_TYPE", "q8_0")):
-            if os.environ.get(k) != want:
-                add(WARN, f"env {k}", f"set {k}={want} in the Ollama service for lower VRAM use (optional)")
+        svc_env = dict(os.environ)
+        try:                                           # Ollama as a systemd service: its env is not in this shell
+            out = subprocess.run(["systemctl", "show", "ollama", "--property=Environment", "--value"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            svc_env.update(dict(kv.split("=", 1) for kv in out.split() if "=" in kv))
+        except Exception:
+            pass
+        need_q8 = int(llm.get("num_ctx", 4096)) > 4096
+        for k, want in (("OLLAMA_FLASH_ATTENTION", "1"), ("OLLAMA_KV_CACHE_TYPE", "q8_0"), ("OLLAMA_NUM_PARALLEL", "1")):
+            if svc_env.get(k) == want:
+                add(OK, f"env {k}", want)
+            else:
+                add(FAIL if need_q8 and k != "OLLAMA_NUM_PARALLEL" else WARN, f"env {k}",
+                    f"not set - num_ctx {llm.get('num_ctx')} needs {k}={want} in the Ollama service to fit in VRAM")
 
     # ── Machine
     gpu = read_gpu()
@@ -157,7 +214,8 @@ def run_checks(config: Dict) -> List[Tuple[str, str, str]]:
 
     # ── Project files
     add(OK if Path("config.yaml").exists() else FAIL, "config.yaml")
-    add(OK if Path("scan_rules.yaml").exists() else WARN, "scan_rules.yaml", "" if Path("scan_rules.yaml").exists() else "missing - built-in defaults are used")
+    add(WARN if Path("scan_rules.yaml").exists() else OK, "scan_rules.yaml",
+        "no longer read - settings moved to config.yaml; delete it" if Path("scan_rules.yaml").exists() else "merged into config.yaml")
     return rows
 
 

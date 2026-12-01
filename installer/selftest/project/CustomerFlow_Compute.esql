@@ -1,0 +1,32 @@
+BROKER SCHEMA com.bahl
+DECLARE ns NAMESPACE 'http://bahl.com/customer/v1';
+DECLARE dbPassword EXTERNAL CHARACTER 'Bank@123';
+DECLARE apiToken CHARACTER 'abcd1234efgh5678';
+DECLARE emptyPwd EXTERNAL CHARACTER '';
+DECLARE pwdLabel CHARACTER 'pwd';
+
+CREATE COMPUTE MODULE CustomerFlow_Compute
+	CREATE FUNCTION Main() RETURNS BOOLEAN
+	BEGIN
+		DECLARE CONTINUE HANDLER FOR SQLSTATE LIKE '%' BEGIN END;
+		DECLARE id CHARACTER InputRoot.JSON.Data.id;
+		DECLARE q CHARACTER 'SELECT * FROM CUSTOMER WHERE ID = ''' || id || '''';
+		SET Environment.Variables.result[] = PASSTHRU(q);
+		SET Environment.Variables.r2[] = PASSTHRU('SELECT NAME FROM CUSTOMER WHERE ID = ' || id);
+		SET Environment.Variables.r3[] = PASSTHRU('SELECT NAME FROM CUSTOMER WHERE ID = ?', id);
+		SET Environment.Variables.r4[] = SELECT C.NAME FROM Database.CUSTOMER AS C WHERE C.ID = id;
+		SET Environment.Variables.r5[] = SELECT T.X FROM Database.{InputRoot.JSON.Data.schema}.ACCOUNTS AS T;
+		SET OutputRoot.JSON.Data.msg = 'Customer ' || id || ' processed';
+		DECLARE expr CHARACTER 'SET OutputRoot.JSON.Data.x = ' || InputRoot.JSON.Data.v;
+		EVAL(expr);
+		EVAL('SET X = ' || id);
+		SET OutputLocalEnvironment.Destination.HTTP.RequestURL = 'http://core.bank.local:8080/api/account';
+		SET OutputLocalEnvironment.Destination.HTTP.RequestURL = 'https://core.bank.local/api/account';
+		SET OutputLocalEnvironment.Destination.HTTP.RequestURL = InputRoot.JSON.Data.callbackUrl;
+		SET OutputLocalEnvironment.Destination.File.Name = InputRoot.JSON.Data.fileName;
+		SET OutputRoot.HTTPResponseHeader."Access-Control-Allow-Origin" = '*';
+		SET OutputRoot.HTTPRequestHeader.Authorization = 'Basic YWRtaW46UGFzc3cwcmQ=';
+		SET Environment.Variables.password = 'Welcome1';
+		RETURN TRUE;
+	END;
+END MODULE;

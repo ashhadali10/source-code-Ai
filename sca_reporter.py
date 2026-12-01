@@ -97,7 +97,7 @@ code{background:#eef2f6;padding:1px 6px;border-radius:4px;font-size:.85em}
 .v{border-left:4px solid var(--line);padding:8px 12px;margin:8px 0;background:#fafbfc;border-radius:4px}
 .v.CRITICAL{border-color:var(--crit)}.v.HIGH{border-color:var(--high)}.v.MEDIUM{border-color:var(--med)}.v.LOW{border-color:var(--low)}
 .v p{margin:4px 0;color:#3e4c59;font-size:.85rem}.v a{color:var(--accent);text-decoration:none;font-size:.82rem}
-.hidden{display:none}@media print{.bar{display:none}details>*{display:block!important}body{background:#fff}}
+.warn{background:#fff7e6;border:1px solid #f5c26b;color:#7a4b00;border-radius:8px;padding:10px 14px;margin:0 0 12px}\n.cov{margin:0 0 6px}.cov summary{cursor:pointer;color:var(--accent);font-weight:600;margin-bottom:8px}\n.hidden{display:none}@media print{.bar{display:none}details>*{display:block!important}body{background:#fff}}
 """
 
 _JS = """
@@ -117,7 +117,7 @@ def _badge(sev: str) -> str:
     return f'<span class="b {esc(sev)}">{esc(sev)}</span>'
 
 
-def build_html(pkgs: List[Dict], project: str, counts: Dict) -> str:
+def build_html(pkgs: List[Dict], project: str, counts: Dict, meta: Optional[Dict] = None) -> str:
     plan_rows = ""
     for p in [p for p in pkgs if p["recommended"]][:15]:
         plan_rows += (f'<tr><td><b>{esc(p["name"])}</b>{"<span class=tag>dev</span>" if p["dev"] else ""}'
@@ -150,17 +150,32 @@ def build_html(pkgs: List[Dict], project: str, counts: Dict) -> str:
                  f'<td>{"<span class=up>"+esc(p["recommended"])+"</span>" if p["recommended"] else "<span class=none>none yet</span>"}</td>'
                  f'<td><code>{esc(", ".join(p["manifests"][:2]))}</code></td>'
                  f'<td><details><summary>{len(p["vulns"])} advisor{"y" if len(p["vulns"])==1 else "ies"}</summary>{cards}</details></td></tr>')
+    meta = meta or {}
+    cov = meta.get("coverage") or []
+    analysed = sum(c.get("packages", 0) for c in cov)
     if not rows:
-        rows = '<tr><td colspan="6" style="text-align:center;padding:30px;color:#6b7785">No vulnerable dependencies found.</td></tr>'
+        if cov and analysed:
+            msg = f"No known vulnerabilities in the {analysed} dependencies that were analysed."
+        elif cov:
+            msg = "Dependency files were found but Trivy could not read any packages from them (see warnings above)."
+        else:
+            msg = "No supported dependency files were found (package-lock.json, yarn.lock, pom.xml, *.csproj, requirements.txt ...)."
+        rows = f'<tr><td colspan="6" style="text-align:center;padding:30px;color:#6b7785">{esc(msg)}</td></tr>'
     cards = "".join(f'<div class="card"><b{style}>{v}</b><span>{k}</span></div>' for k, v, style in [
         ("Packages", counts["packages"], ""), ("Advisories", counts["vulns"], ""),
         ("Critical", counts["CRITICAL"], ' style="color:var(--crit)"'), ("High", counts["HIGH"], ' style="color:var(--high)"'),
         ("Medium", counts["MEDIUM"], ' style="color:var(--med)"'), ("Low", counts["LOW"], ' style="color:var(--low)"'),
         ("With a fix", counts["fixable"], ' style="color:#166534"')])
+    warn_html = "".join(f'<div class="warn">⚠ {esc(w)}</div>' for w in (meta.get("warnings") or []))
+    cov_rows = "".join(f'<tr><td><code>{esc(c.get("target"))}</code></td><td>{esc(c.get("type"))}</td><td>{esc(c.get("packages"))}</td>'
+                       f'<td>{esc(c.get("vulnerabilities"))}</td></tr>' for c in cov)
+    cov_html = (f'<details class="cov"><summary>What was analysed ({len(cov)} dependency file(s), {analysed} packages)</summary>'
+                f'<div class="panel"><table><thead><tr><th>File</th><th>Type</th><th>Packages</th><th>Advisories</th></tr></thead>'
+                f'<tbody>{cov_rows}</tbody></table></div></details>') if cov else ""
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SCA Report - {esc(project)}</title><style>{_CSS}</style></head><body><div class="wrap">
 <h1>Dependency (SCA) Report</h1><div class="sub">{esc(project)} · vulnerable and outdated components found in package.json, lock files, pom.xml, *.csproj and similar manifests</div>
-<div class="cards">{cards}</div>{plan}
+{warn_html}<div class="cards">{cards}</div>{cov_html}{plan}
 <h2>All affected packages</h2>
 <div class="bar"><input id="q" placeholder="Search package / CVE / version"><select id="s"><option value="">All severities</option>
 <option>CRITICAL</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option></select>
@@ -172,7 +187,7 @@ def build_html(pkgs: List[Dict], project: str, counts: Dict) -> str:
 
 
 # ───────────────────────────── public API
-def build_sca_report(findings: List[Dict], project: str, out_dir) -> Optional[Path]:
+def build_sca_report(findings: List[Dict], project: str, out_dir, meta: Optional[Dict] = None) -> Optional[Path]:
     """Write sca_report.html / sca_findings.json / sca_report.csv into out_dir. Returns the HTML path."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -183,8 +198,9 @@ def build_sca_report(findings: List[Dict], project: str, out_dir) -> Optional[Pa
         for v in p["vulns"]:
             if v["severity"] in counts:
                 counts[v["severity"]] += 1
-    (out / "sca_report.html").write_text(build_html(pkgs, project, counts), encoding="utf-8")
-    (out / "sca_findings.json").write_text(json.dumps({"project": project, "summary": counts, "packages": pkgs},
+    (out / "sca_report.html").write_text(build_html(pkgs, project, counts, meta), encoding="utf-8")
+    (out / "sca_findings.json").write_text(json.dumps({"project": project, "summary": counts, "packages": pkgs, "coverage": (meta or {}).get("coverage", []),
+                                                       "warnings": (meta or {}).get("warnings", [])},
                                                       indent=2, default=list), encoding="utf-8")
     with open(out / "sca_report.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)

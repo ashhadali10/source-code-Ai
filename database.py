@@ -7,6 +7,35 @@ from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Any, Optional
 
+_STR_LIT = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`')
+_FLAG_LINE = re.compile(r"^>>>\s*\d+ \| ?(.*)$", re.M)
+
+
+def code_anchor(finding: Dict) -> str:
+    """Flagged line without string literals / whitespace: survives line shifts, but tells two sites apart."""
+    m = _FLAG_LINE.search(str(finding.get("evidence") or ""))
+    code = re.sub(r"\s+", "", _STR_LIT.sub('""', m.group(1))) if m else ""
+    return code or f"L{finding.get('line', 0)}"
+
+
+_CACHE_PATH_RE = re.compile(r"/(?:unpacked|decompiled)/[0-9a-f]{12,40}/")
+
+
+def portable_path(finding: Dict) -> str:
+    """The file's path INSIDE the project, used for the finding id. Independent of where the project was unpacked
+    (portal upload folder, cache folder) and of the archive's own file name (Payments.zip vs Payments_v2.zip), so a
+    finding keeps its id in the next version of the code - which is what revalidation by id needs."""
+    if finding.get("id_path"):
+        return str(finding["id_path"])
+    rel = str(finding.get('relative_path') or '').replace("\\", "/")
+    if rel and not rel.startswith("/") and not rel.startswith("../") and not re.match(r"^[A-Za-z]:/", rel):
+        if "!/" in rel:
+            rel = rel.split("!/", 1)[1]                # 'App.zip!/src/A.java' -> 'src/A.java'
+        return rel.lstrip("./")
+    path = str(finding.get('absolute_path') or rel).replace("\\", "/")
+    m = _CACHE_PATH_RE.search(path)
+    return path[m.end():].split("/", 1)[-1] if m else path
+
 
 class DatabaseManager:
     def __init__(self, db_path: str):
@@ -15,7 +44,7 @@ class DatabaseManager:
         self._init_db()
 
     def _get_conn(self):
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -117,6 +146,17 @@ class DatabaseManager:
             );
         """)
         conn.commit()
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            cursor.executescript("""
+                CREATE INDEX IF NOT EXISTS ix_findings_proj_stable ON findings(project_id, stable_id);
+                CREATE INDEX IF NOT EXISTS ix_findings_scan ON findings(scan_id);
+                CREATE INDEX IF NOT EXISTS ix_history_scan ON finding_history(scan_id);
+                CREATE INDEX IF NOT EXISTS ix_history_finding ON finding_history(finding_id);
+            """)
+            conn.commit()
+        except Exception:
+            pass
 
         # Add columns that older DBs are missing (migration for existing DBs)
         try:
@@ -177,8 +217,11 @@ class DatabaseManager:
     # FINDINGS
     # ────────────────────────────────────────────────────
 
-    def upsert_finding(self, finding: Dict, project_id: int, scan_id: str) -> str:
-        conn = self._get_conn()
+    def upsert_finding(self, finding: Dict, project_id: int, scan_id: str, conn=None) -> str:
+        """Pass an open `conn` to batch many upserts in one transaction (the caller commits)."""
+        own = conn is None
+        if own:
+            conn = self._get_conn()
         cursor = conn.cursor()
 
         clean_evidence = re.sub(
@@ -188,8 +231,15 @@ class DatabaseManager:
         )
         clean_evidence = "".join(clean_evidence.split())
 
+        # path + rule + code of the flagged line (+ occurrence index for identical lines): two hits of the same
+        # rule in one file get two ids, and the id survives code moving up or down the file
+        # Files taken out of an archive / jar live in a cache folder named after the archive's hash: that path
+        # changes with every new version of the archive. Their identity is the display path
+        # ('App.zip!/lib/x.jar!/com/a/B.java'), so "new / still present / fixed" works across versions.
+        id_path = portable_path(finding)
         stable_id = hashlib.sha256(
-            f"{finding.get('absolute_path', finding['relative_path'])}:{finding['rule_id']}:{finding.get('cwe', '')}".encode()
+            f"{id_path}:{finding['rule_id']}:"
+            f"{code_anchor(finding)}:{int(finding.get('occurrence') or 0)}".encode()
         ).hexdigest()[:16]
         version_hash = hashlib.sha256(f"{stable_id}:{clean_evidence}".encode()).hexdigest()
         finding_id = f"FIND-{stable_id.upper()}"
@@ -212,9 +262,12 @@ class DatabaseManager:
                     event_type, new_status = 'REAPPEARED', 'OPEN'
                 elif old_status == 'RESOLVED':              # marked fixed, but the scanner still finds it
                     event_type, new_status = 'REGRESSION', 'REGRESSION'
+                # the display path is refreshed too (e.g. 'Archive.zip!/src/File.esql' instead of a temp folder)
                 cursor.execute("UPDATE findings SET last_seen = ?, scan_id = ?, status = ?, "
-                               "vulnerability_name = COALESCE(NULLIF(?, ''), vulnerability_name) WHERE id = ?",
-                               (now, scan_id, new_status, finding.get('vulnerability_name') or '', existing['id']))
+                               "vulnerability_name = COALESCE(NULLIF(?, ''), vulnerability_name), "
+                               "relative_path = ?, absolute_path = ? WHERE id = ?",
+                               (now, scan_id, new_status, finding.get('vulnerability_name') or '',
+                                finding['relative_path'], finding['absolute_path'], existing['id']))
             else:
                 event_type = 'CHANGED'
                 new_status = {'NEW': 'OPEN', 'OPEN': 'OPEN', 'POTENTIALLY_FIXED': 'OPEN',
@@ -271,23 +324,24 @@ class DatabaseManager:
             version_hash, finding.get('message', '')
         ))
 
-        conn.commit()
-        conn.close()
+        if own:
+            conn.commit()
+            conn.close()
         return finding_id
 
     # ────────────────────────────────────────────────────
     # FIXED-FINDING TRACKING
     # ────────────────────────────────────────────────────
-    UNSEEN_TOOLS = {"semgrep": "semgrep", "gitleaks": "gitleaks", "trivy": "trivy", "hadolint": "hadolint",
-                    "ai_file_review": "ai_finder"}
+    UNSEEN_TOOLS = {"semgrep": "semgrep", "gitleaks": "gitleaks", "trivy": "trivy", "hadolint": "hadolint"}
 
-    def mark_unseen(self, project_id: int, scan_id: str, ok_scanners: set) -> Dict[str, int]:
+    def mark_unseen(self, project_id: int, scan_id: str, ok_scanners: set,
+                    severities: Optional[List[str]] = None) -> Dict[str, int]:
         """After a scan: open findings that this scan did NOT report.
 
         First time unseen  -> POTENTIALLY_FIXED   (fix looks done, waiting for a second clean scan or `validate`)
         Second time unseen -> RESOLVED
         Only findings of scanners that finished OK in this scan are touched (a crashed Semgrep must never
-        'fix' everything).
+        'fix' everything), and only severities this scan reported (a filter change is not a fix).
         """
         tools = [t for t, name in self.UNSEEN_TOOLS.items() if name in ok_scanners]
         out = {"potentially_fixed": 0, "resolved": 0}
@@ -296,10 +350,12 @@ class DatabaseManager:
         conn = self._get_conn()
         cur = conn.cursor()
         q = ",".join("?" * len(tools))
+        sevs = [str(s).upper() for s in (severities or [])]
+        sev_sql = f" AND UPPER(severity) IN ({','.join('?' * len(sevs))})" if sevs else ""
         cur.execute(f"""SELECT id, finding_id, status FROM findings
                         WHERE project_id = ? AND COALESCE(scan_id, '') != ? AND tool IN ({q})
-                        AND status IN ('NEW','OPEN','CONFIRMED','NOT_FIXED','PARTIALLY_FIXED','REGRESSION','POTENTIALLY_FIXED')""",
-                    (project_id, scan_id, *tools))
+                        AND status IN ('NEW','OPEN','CONFIRMED','NOT_FIXED','PARTIALLY_FIXED','REGRESSION','POTENTIALLY_FIXED')"""
+                    + sev_sql, (project_id, scan_id, *tools, *sevs))
         for row in cur.fetchall():
             if row["status"] == "POTENTIALLY_FIXED":
                 new, event = "RESOLVED", "AUTO_RESOLVED"
@@ -413,6 +469,26 @@ class DatabaseManager:
     # REPORTS
     # ────────────────────────────────────────────────────
 
+    def find_by_id(self, ident: str) -> Optional[Dict]:
+        """Latest stored finding whose id is `ident` (FIND-... , case-insensitive, also a unique prefix of 8+ chars)."""
+        key = ident.strip().upper()
+        if not key.startswith("FIND-"):
+            key = "FIND-" + key
+        if len(key) < 13:
+            return None
+        conn = self._get_conn()
+        try:
+            rows = conn.execute("SELECT * FROM findings WHERE finding_id LIKE ? ORDER BY last_seen DESC LIMIT 2",
+                                (key + "%",)).fetchall()
+        except sqlite3.OperationalError:
+            rows = conn.execute("SELECT * FROM findings WHERE finding_id LIKE ? LIMIT 2", (key + "%",)).fetchall()
+        finally:
+            conn.close()
+        exact = [r for r in rows if str(r["finding_id"]).upper() == key]
+        if exact:
+            return dict(exact[0])
+        return dict(rows[0]) if len(rows) == 1 else None
+
     def get_scan_data(self, scan_id: str, severity_filter: List[str] = None) -> Dict:
         """
         Fetch scan data.
@@ -446,14 +522,8 @@ class DatabaseManager:
             allowed = {str(s).upper() for s in severity_filter}
             findings = [f for f in findings if str(f.get("severity", "")).upper() in allowed]
 
-        cursor.execute("""
-            SELECT * FROM finding_history
-            WHERE scan_id = ?
-            OR finding_id IN (
-                SELECT finding_id FROM findings
-                WHERE project_id = (SELECT project_id FROM scans WHERE scan_id = ?)
-            )
-        """, (scan_id, scan_id))
+        # only this scan's events (the full project history grew findings.json on every scan and nothing read it)
+        cursor.execute("SELECT * FROM finding_history WHERE scan_id = ?", (scan_id,))
         history = [dict(row) for row in cursor.fetchall()]
 
         cursor.execute("SELECT project_path FROM projects WHERE id = ?", (scan.get('project_id'),))

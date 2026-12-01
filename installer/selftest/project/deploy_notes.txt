@@ -1,0 +1,14 @@
+Deploy steps for CustomerApp
+Server: http://10.10.1.5:7800/customer
+Docs: https://www.ibm.com/docs/en/app-connect
+License: http://www.apache.org/licenses/LICENSE-2.0
+DB user: coreapp
+DB password: Core@2024!
+password = ${DB_PASS}
+Password: <ask admin>
+CREATE USER appuser IDENTIFIED BY Secret123;
+ALTER USER appuser IDENTIFIED BY :newpwd;
+GRANT ALL PRIVILEGES ON customer TO appuser;
+GRANT SELECT ON accounts TO PUBLIC;
+GRANT SELECT ON accounts TO reporting;
+mysql://admin:Adm1nPass@db.bank.local:3306/core

@@ -1,6 +1,46 @@
-scanner:
-  target_languages: ["java", "javascript", "vue", "esql", "docker", "csharp", "cs"]
-  exclude_dirs: ["node_modules", "target", "build", "dist", "coverage", "vendor", "venv", ".git", "__pycache__", ".scanner_cache", "bin", "obj"]
+# ═══════════════════════════════════════════════════════════
+# FILE ROUTING — har file sirf ek analysis mein jaati hai
+#   source     -> Semgrep (+ AI review of its findings)         -> Code Security Report
+#   dockerfile -> Trivy misconfig + Hadolint                     -> Code Security Report
+#   manifest   -> Trivy SCA only (package.json, lock files ...)  -> Dependency (SCA) Report
+#   config     -> Gitleaks only (.env, appsettings.json, keys)   -> Code Security Report (real secrets only)
+#   ignore     -> minified/generated/binary/template/too big
+# Defaults built-in hain; sirf jo badalna ho wahi likho.
+# (pehle ye scan_rules.yaml mein tha — ab sab yahin hai)
+# ═══════════════════════════════════════════════════════════
+filters:
+  # the ONE exclude-dir list: Semgrep, Trivy, Gitleaks, Hadolint and the cache all use it
+  exclude_dirs: [node_modules, target, build, dist, coverage, vendor, venv, .venv, .git, __pycache__,
+                 .scanner_cache, .scanner_data, reports, bin, obj, packages, .vs, .idea, .next, out]
+  max_file_kb: 1500          # bigger source files are skipped (usually generated bundles)
+  skip_generated: true       # files whose header says auto-generated / do not edit
+  # manifests: [package.json, package-lock.json, ...]      # replace the built-in manifest list
+  # manifest_patterns: ["*.csproj", "*.sln"]
+  # config_patterns: [".env", ".env.*", "appsettings*.json", "web.config", "*.pem", "*.key"]
+  # template_patterns: ["*.example", "*.sample", "*.template"]     # never scanned for secrets
+  # skip_globs: ["*.min.js", "*.map", "*.png"]
+  # dockerfile_patterns: ["dockerfile", "dockerfile.*", "dockerfile-*", "*.dockerfile", "containerfile"]
+
+semgrep:
+  enabled: true
+  # IBM ACE: .esql (code), .msgflow/.subflow/.cmf (flows), .policyxml (policies); config: .properties .yml .yaml
+  # .xml .wsdl; .sql scripts and .txt notes - rules in rules/esql/. Archives (.jar .war .ear .bar): see jar_decompile.
+  include_extensions: [.js, .jsx, .ts, .tsx, .vue, .cs, .java, .esql, .msgflow, .subflow, .cmf, .policyxml, .txt,
+                       .sql, .properties, .yml, .yaml, .xml, .wsdl, .html, .htm, .kt, .kts, .swift, .m, .mm]
+  # Registry packs are chosen by the languages found. Uncomment to pin them ([] = only your rules/*).
+  # registry_packs: [p/owasp-top-ten, p/security-audit, p/command-injection, p/javascript]
+  # jobs: 4                   # parallel Semgrep workers (default: half of the CPU cores)
+  # max_target_bytes: 2000000
+  # rule_timeout: 30          # seconds per rule per file
+  exclude_filenames: [package-lock.json, yarn.lock, pnpm-lock.yaml, package.json, composer.lock, Gemfile.lock, poetry.lock]
+  # .jar files: library jars (found in the Trivy Java DB) get their CVEs from Trivy (trivy.sca.scan_jars);
+  # all OTHER jars are your own code -> decompiled with tools/cfr.jar and scanned with the Java / ACE rules.
+  jar_decompile:
+    enabled: true
+    own_groups: []            # Maven groupIds that are always your code, e.g. [com.bahl]
+    max_jar_mb: 100           # bigger jars are skipped
+    max_classes: 5000         # jars with more own classes are skipped (fat jars)
+    timeout: 300              # seconds per jar
 
 # ═══════════════════════════════════════════════════════════
 # EXCLUDE — sab scanners isko respect karenge
@@ -17,129 +57,104 @@ exclude:
     - "generated/"
     - "*.spec.js"
     - "*.test.js"
+    - ".env*"           # .env, .env.local, .env.uat ...: local / UAT values, reviewed - not reported
+    - "*.env"           # local.env, uat.env
   extensions: []
-  rules: []
+  rules:
+    - "DS-0026"         # Trivy: no HEALTHCHECK in the Dockerfile (LOW, not a security issue for us)
 
 # ═══════════════════════════════════════════════════════════
-# SMART REVIEW — AI sirf CRITICAL/HIGH, whitelist, dedup
-# (ye section ab scan.py me actually use hota hai; scan_rules.yaml ke upar override karta hai)
+# SMART REVIEW — AI sirf CRITICAL/HIGH (sabse khatarnak pehle), dedup
+# (secrets ab Gitleaks/CWE-798 lane se rule-based decide hote hain; auto-TP whitelist hata di)
 # ═══════════════════════════════════════════════════════════
 smart_review:
   review_severities: ["CRITICAL", "HIGH"]
 
-  # Ye rules AI review NA karein — direct TRUE_POSITIVE
-  always_true_positive:
-    - "hardcoded"
-    - "hard-coded"
-    - "generic.secrets"
-    - "detected-aws"
-    - "detected-generic-api-key"
-    - "detected-private-key"
-    - "private-key"
-    - "detected-password"
-    - "aws-access-token"
-    - "slack-token"
-    - "github-pat"
-    - "detected-google-api-key"
-
   deduplicate: true
 
 # ═══════════════════════════════════════════════════════════
-# AI TRIAGE — how many findings the AI looks at, and how duplicates are merged
+# AI TRIAGE
 # ═══════════════════════════════════════════════════════════
+# AUTO MODE (koi option dene ki zaroorat nahi):  python3 main.py scan <project>
+#   * AI sirf CRITICAL + HIGH dekhta hai (lagbhag har real code bug - SQLi, RCE, XSS - HIGH hota hai;
+#     sirf 1 rule CRITICAL deta hai, isliye "CRITICAL only" se AI kuch bhi review nahi karta)
+#   * sabse khatarnak pehle (injection / RCE / deserialization), test files sabse aakhir mein
+#   * har scan max 15 NAYE reviews + max 10 minute; jo bacha wo agle scan mein (pehle wale cache se free)
 ai_triage:
-  max_findings: 40          # AI budget per scan: most severe first. 0 = unlimited
-  chunk_size: 25            # findings per AI chunk (cache is saved after each chunk; Ctrl+C keeps progress)
-  dedup_mode: pattern       # pattern = same rule + same code shape in N files -> 1 finding, N locations
-                            # rule    = same rule + same message (old behaviour, merges more, less accurate)
+  max_findings: 15          # NEW AI reviews per scan (cached, unchanged findings don't count). 0 = no limit
+  max_minutes: 10           # AI time limit per scan (--ai-minutes overrides). 0 = no limit
+  chunk_size: 5             # the time limit is checked after every chunk -> stops within ~1-2 minutes of the limit
+  dedup_mode: pattern
 
 # ═══════════════════════════════════════════════════════════
-# LLM  (Ollama)   Tuned for: RTX 5080 Laptop 16 GB VRAM, 32 GB RAM
+# LLM (Ollama) — OPTIMIZED for RTX 5080 Laptop 16GB VRAM + Devstral 24B
 # ═══════════════════════════════════════════════════════════
 llm:
   provider: ollama
   url: http://localhost:11434/api/chat
-  # ONE model stays loaded in VRAM = no model swapping = fastest.
-  # q5_1 14B is ~10.5 GB: fits in 16 GB together with an 8k context.
   models:
-    - qwen2.5-coder:14b-instruct-q5_1
-  # Optional stronger second opinion (different model family, MoE so it is quick even with partial CPU offload).
-  # Needs ~19 GB -> Ollama will split it between GPU and RAM. Uncomment to try:
-  # reviewer_model: qwen3-coder:30b
-  timeout: 600
-  max_workers: 2            # set  OLLAMA_NUM_PARALLEL=2  for Ollama (see README / answer); with 1 it just queues
-  retries: 2
-  keep_alive: 60m
-  num_ctx: 8192             # keep this CONSTANT: changing it between requests makes Ollama reload the model
-  num_predict: 900
+    - devstral-small-2:24b
+
+  timeout: 300              # one answer normally takes 15-60s; 5 min = stuck request, move on
+  max_workers: 1            # Single worker — 16GB VRAM ke saath parallel possible nahi
+  retries: 1               # retries only for network errors / truncated answers
+  keep_alive: 30m           # 30 min keep-alive (RAM bachane ke liye)
+  # 8K context: Ollama ko OLLAMA_FLASH_ATTENTION=1 + OLLAMA_KV_CACHE_TYPE=q8_0 + OLLAMA_NUM_PARALLEL=1 ke saath chalao.
+  # q8 KV cache ki wajah se 8K context utni hi VRAM leta hai jitni pehle 4K (~0.6 GB): model ~14 GB + KV + buffers
+  # ≈ 15.2 / 15.9 GB (RTX 5080 Laptop 16 GB). Bina in env vars ke 8K fit nahi hoga -> wapas 4096 karo.
+  num_ctx: 8192             # keep CONSTANT: changing it makes Ollama reload the model
+  num_predict: 1024         # answer length limit (truncated answers get one retry with more room)
   temperature: 0.0
   structured_output: true
-  review_mode: auto         # auto = second look only at TRUE_POSITIVE / HIGH+ / low-confidence results
+  review_mode: auto
   min_confidence: 0.6
   review_conf_threshold: 0.85
-  min_evidence_ratio: 0.7   # share of quoted evidence lines that must exist verbatim in the code (was 0.5)
-  require_sink_anchor: true # a TRUE_POSITIVE must quote the flagged line itself
+  min_evidence_ratio: 0.7
+  require_sink_anchor: true
 
   # ── context sent to the model ──
-  compact_context: true     # first try ONLY flagged lines +/- compact_context_lines (small, fast prompt) ...
+  compact_context: true
   compact_context_lines: 6
   compact_max_chars: 1800
-  #   ... and use the whole function + helpers only if the model needs more, or if the rest of the function
-  #   contains an input source / validation call.
-  context_lines: 12
-  max_function_lines: 60
-  max_context_chars: 6000
+  context_lines: 20
+  max_function_lines: 100
+  max_context_chars: 12000  # ~3.8K tokens of code: prompt ~5.3K + answer 1K < 8K context
   fix_max_chars: 6000
-  whole_file_max_chars: 10000   # for the optional AI file finder
 
 ai_mode:
-  vulnerability_finder: false   # AI looks for NEW issues in small files (more false positives; enable when needed)
-  finding_reviewer: true        # AI validates Semgrep/Trivy findings (strict, evidence based)
-
-ai_review_options:
-  review_findings: false
-  review_whole_file: false
-  review_fixes: false
+  finding_reviewer: true
 
 trivy:
-  modes:
-    misconfig: true
-    sca: true
-    sbom: true
-  severity: ["CRITICAL", "HIGH", "MEDIUM"]
+  airgapped: auto           # auto = detect internet once per scan; true = never download (VM without internet)
+  offline_scan: true
+  severity: ["CRITICAL", "HIGH", "MEDIUM"]     # dependency (SCA) advisories to report
   sbom_format: "spdx-json"
   sbom_output_dir: "./reports/sbom"
   timeout: 600
+  misconfig:
+    enabled: true             # Dockerfile misconfiguration
+    target_filenames: [Dockerfile, dockerfile]
+  sca:
+    enabled: true             # dependency CVEs -> SCA report
+    ignore_unfixed: false     # true = hide advisories that have no fixed version yet
+    scan_jars: true           # libraries inside .jar files (needs the Trivy Java DB, ~1.5 GB)
+  sbom:
+    enabled: true
 
-ai_code_review:
-  enabled: false
-  max_file_lines: 150
-  max_total_lines: 600
-  only_files_with_findings: true   # review only files Semgrep already flagged (runs after Semgrep)
 
 # ═══════════════════════════════════════════════════════════
 # PERFORMANCE
 # ═══════════════════════════════════════════════════════════
 performance:
-  parallel_scanners: true   # Semgrep, Hadolint, Gitleaks, Trivy (and the AI finder) run at the same time
-  max_workers: 4
+  parallel_scanners: true
+  max_workers: 6             # Ultra 9 mein 24 cores — 6 parallel scanners
 
 cache:
-  enabled: true             # skip unchanged files / unchanged dependencies on the next scan
-  dir: .scanner_cache       # (disable once with:  SCANNER_NO_CACHE=1 python main.py scan ...)
-  semgrep_ttl_days: 7       # registry rule packs update online, so cached Semgrep results expire
-  trivy_ttl_hours: 12       # the CVE database updates daily
+  enabled: true
+  dir: .scanner_cache
+  semgrep_ttl_days: 7
+  trivy_ttl_hours: 12
 
-# slow_mode is only for cooling a laptop down. It is OFF by default because it makes scans very slow.
-# When enabled: findings are processed in batches of batch_size with a pause between batches.
-# delay_between_findings > 0 brings back the old "one finding at a time" mode (slower, reloads models).
-slow_mode:
-  enabled: false
-  delay_between_findings: 0
-  batch_size: 10
-  long_pause_after_batch: 60
-  pause_before_start: 0
-  skip_validated: true
 
 database:
   path: .scanner_data/scanner.db
@@ -147,9 +162,53 @@ database:
 reporting:
   output_dir: ./reports
   mask_secrets: true
+  # one row per rule per file (15 secrets in one .env = one finding, lines listed inside); false = one row per line
+  group_same_file: true
+  # MEDIUM included: most Semgrep registry rules are WARNING -> MEDIUM and were silently dropped.
+  # MEDIUM is shown (NOT_REVIEWED) but only reviewed by the AI with --ai medium.
+  include_severities: ["CRITICAL", "HIGH", "MEDIUM"]
+  # Dockerfile findings (Trivy misconfig + Hadolint) are few and rule-based: show every severity
+  dockerfile_include_severities: ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+
+# Android (.apk .aab .xapk .apks) and iOS (.ipa) apps: decoded with apktool, own code decompiled with jadx,
+# library versions -> CVE check, manifest / network config / signing / Info.plist / binary checks.
+mobile:
+  jadx_heap: 3g              # Java memory for jadx; raise for very large apps (needs that much free RAM)
+  decompile_timeout: 1200    # seconds per tool and app
+
+# MobSF in Docker (installed by the update package, container "secscanner-mobsf", listens on 127.0.0.1 only).
+# Second opinion on .apk / .ipa: only HIGH results; repeats of our own findings just mark them "confirmed".
+mobsf:
+  enabled: true
+  url: http://127.0.0.1:8000
+  # api_key_file: /root/.local/share/secscanner/mobsf/api_key   (default: <install>/mobsf/api_key)
+  timeout: 1800
+
+# Ghidra (headless) on the app's own native code (.so / iOS executable); third-party libraries are skipped.
+ghidra:
+  enabled: true
+  max_minutes: 45            # per scan
+  timeout_per_binary: 1200
+  max_binary_mb: 60
+
+# Android Lint (security checks only) on Android source projects (Java / Kotlin), no Gradle needed.
+android_lint:
+  heap: 3g
+  timeout: 1800
 
 tools:
   semgrep: true
   gitleaks: true
   hadolint: true
   trivy: true
+  spotbugs: true      # Java bytecode security (SpotBugs + FindSecBugs) on .jar/.war/.ear
+  docker_review: true # deep Dockerfile / .dockerignore / docker-compose review (rules/docker/docker_rules.yml)
+  bandit: true        # Python (.py)
+  gixy: true          # nginx configs
+  shellcheck: true    # shell scripts (security-relevant checks only)
+  config_review: true # .npmrc package.json openapi .html .sh .cmd .tex maven-wrapper pom .map .bak (rules/config)
+  trufflehog: true    # secret detection, offline (--no-verification), complements gitleaks
+  mobile_review: true # .apk / .ipa: manifest, network security config, signing, Info.plist, binary (rules/mobile)
+  mobsf: true         # MobSF second opinion on .apk / .ipa (needs the secscanner-mobsf container)
+  ghidra: true        # native code of the app (.so / iOS executable)
+  android_lint: true  # Android source projects (Java / Kotlin)

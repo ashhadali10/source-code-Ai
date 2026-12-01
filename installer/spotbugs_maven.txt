@@ -1,0 +1,27 @@
+# SpotBugs 4.10.5 + FindSecBugs 1.14.0 and their libraries (Maven Central). sha256  file  url
+8d0af71a88a5324fbe10909cc2ac4145a358c9af52fd6f796bdc0b0e42c7665f  spotbugs-4.10.5.jar  https://repo1.maven.org/maven2/com/github/spotbugs/spotbugs/4.10.5/spotbugs-4.10.5.jar
+6fa340344fa433ff46c2985dab1010e8bc739f9395c983594a5240095e92abc8  findsecbugs-plugin-1.14.0.jar  https://repo1.maven.org/maven2/com/h3xstream/findsecbugs/findsecbugs-plugin/1.14.0/findsecbugs-plugin-1.14.0.jar
+fcff37e6a0227a9f5ee81a7c07f51249307fa15889b56a359ae6f773c164c22b  asm-commons-9.11.jar  https://repo1.maven.org/maven2/org/ow2/asm/asm-commons/9.11/asm-commons-9.11.jar
+d5a23a677f31b8a7d2419895906e1fcbd9ac995beffb20944c8610c1bc377609  asm-util-9.11.jar  https://repo1.maven.org/maven2/org/ow2/asm/asm-util/9.11/asm-util-9.11.jar
+a1421c20978ca0a330f241b17923a751a23fb1c9423fda1aba7591bb086b01d8  asm-analysis-9.11.jar  https://repo1.maven.org/maven2/org/ow2/asm/asm-analysis/9.11/asm-analysis-9.11.jar
+da8ad24d0bf7efb0674a906f59a7d441692b641718371f3bce6762b191a169fd  asm-tree-9.11.jar  https://repo1.maven.org/maven2/org/ow2/asm/asm-tree/9.11/asm-tree-9.11.jar
+5fe3b469b8646e5bc53a897840952d63b712d4923d2a7a26aebc585f1fec7676  asm-9.11.jar  https://repo1.maven.org/maven2/org/ow2/asm/asm/9.11/asm-9.11.jar
+a37a65752e861c07d313ca47bef0eb75bf7643152c82ca54c4f42d036850b4fb  bcel-6.13.0.jar  https://repo1.maven.org/maven2/org/apache/bcel/bcel/6.13.0/bcel-6.13.0.jar
+be5805392060c71474bf6c9a67a099471274d30b83eef84bfc4e0889a4f1dcc0  jcip-annotations-1.0-1.jar  https://repo1.maven.org/maven2/net/jcip/jcip-annotations/1.0/jcip-annotations-1.0.jar
+3fae79e081096e1410645eb3557c63b79ca266d510ab479889511109becd1690  dom4j-2.2.0.jar  https://repo1.maven.org/maven2/org/dom4j/dom4j/2.2.0/dom4j-2.2.0.jar
+2cbd119bf1961c28788310963dc80ba65f58cdeec1dd139c8bdb1240faa2c36f  gson-2.14.0.jar  https://repo1.maven.org/maven2/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar
+58d2da30f058512a1e7f914e39241deca4dff5c27a085b4ed2faa9e7208067f6  commons-text-1.15.0.jar  https://repo1.maven.org/maven2/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar
+a2af247ec4db6eb8947e18e23e0433e4871a7c5d0a40e1f92e46ede54ae1defe  commons-lang3-3.21.0.jar  https://repo1.maven.org/maven2/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar
+070d75f261fe4c5b8202508366715f7f2d4660f88c8ef7e6d3575e48c9683b66  jspecify-1.0.1.jar  https://repo1.maven.org/maven2/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar
+7e1446499b359675d8aabe6af2de86b85e72ae8a2a932c0b40d0e5ba57097439  slf4j-api-2.0.20.jar  https://repo1.maven.org/maven2/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar
+2f28af17ad61a7daad0f3df070198c4a5807d3ffd98a5408f670cd19fc2dce84  spotbugs-annotations.jar  https://repo1.maven.org/maven2/com/github/spotbugs/spotbugs-annotations/4.10.5/spotbugs-annotations-4.10.5.jar
+3e2a755b283fd492fa4be204294c7abb7cd63ac94fb366baab9c7bb9afb00b6d  jaxen-2.0.6.jar  https://repo1.maven.org/maven2/jaxen/jaxen/2.0.6/jaxen-2.0.6.jar
+b571af282f25d7301059f788b9a149aab8b5cdc14ef3d212dc5425d3dcbb9a97  Saxon-HE-12.10.jar  https://repo1.maven.org/maven2/net/sf/saxon/Saxon-HE/12.10/Saxon-HE-12.10.jar
+2ec8c3bf5a6d7c89be8620116a2fc973f7dda1ad0261ad393c4d4726edfd3dcb  log4j-core-2.26.1.jar  https://repo1.maven.org/maven2/org/apache/logging/log4j/log4j-core/2.26.1/log4j-core-2.26.1.jar
+2b9a7b1f726fb86216dbd2c8321eabe0221dbd5b1be81c18e1cb53811b104758  commons-io-2.22.0.jar  https://repo1.maven.org/maven2/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar
+b49c5c958316ed67a09c699dda9aa749caf434d51d863dea599ef36a49b9c855  error_prone_annotations-2.48.0.jar  https://repo1.maven.org/maven2/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar
+766ad2a0783f2687962c8ad74ceecc38a28b9f72a2d085ee438b7813e928d0c7  jsr305-3.0.2.jar  https://repo1.maven.org/maven2/com/google/code/findbugs/jsr305/3.0.2/jsr305-3.0.2.jar
+1fe4d5b92f708dcdb82dbce12919e0171e6b5ca62c6dca6220483625098feb5f  xmlresolver-5.3.3.jar  https://repo1.maven.org/maven2/org/xmlresolver/xmlresolver/5.3.3/xmlresolver-5.3.3.jar
+b0c487ad2f3e558be8d829c916d2458d10aca6a5bafa7a4d0524b70845e48a5c  xmlresolver-5.3.3-data.jar  https://repo1.maven.org/maven2/org/xmlresolver/xmlresolver/5.3.3/xmlresolver-5.3.3-data.jar
+f1810a4704ccce019d02bba029dc02a4f2ac0c997f647b465e7d409c1927f822  log4j-api-2.26.1.jar  https://repo1.maven.org/maven2/org/apache/logging/log4j/log4j-api/2.26.1/log4j-api-2.26.1.jar
+cbdfb4c2bcc10f0927c61036db54924250f3924ecd13ea913cefe4f99c08fa66  log4j-slf4j2-impl-2.26.1.jar  https://repo1.maven.org/maven2/org/apache/logging/log4j/log4j-slf4j2-impl/2.26.1/log4j-slf4j2-impl-2.26.1.jar

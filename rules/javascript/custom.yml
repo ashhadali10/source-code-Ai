@@ -334,6 +334,17 @@ rules:
           - pattern: $DB.$M($X + "...", ...)
           - pattern: $DB.$M("..." + $X + "...", ...)
           - pattern: $DB.$M(String.raw`...${$X}...`, ...)
+      # constants, numbers and identifiers/expressions that cannot carry SQL are not injection
+      - metavariable-regex:
+          metavariable: $X
+          regex: '^(?!["''`])(?![A-Z][A-Z0-9_]*$)(?!.*\.[A-Z][A-Z0-9_]*$)(?!(?i:.*(placeholder|questionmark|marks)).*$)(?![0-9]+$).+$'
+      - pattern-not: $DB.$M(..., "..." + Number(...), ...)
+      - pattern-not: $DB.$M(..., "..." + parseInt(...), ...)
+      - pattern-not: $DB.$M(..., "..." + parseFloat(...), ...)
+      - pattern-not: $DB.$M(..., "..." + $Y.length, ...)
+      - pattern-not: $DB.$M(..., "..." + $Y.toFixed(...), ...)
+      - pattern-not: $DB.$M(..., `...${Number(...)}...`, ...)
+      - pattern-not: $DB.$M(..., `...${parseInt(...)}...`, ...)
       - metavariable-regex:
           metavariable: $M
           regex: ^(query|execute|raw|exec|run|queryRaw|\$queryRawUnsafe|\$executeRawUnsafe|literal)$

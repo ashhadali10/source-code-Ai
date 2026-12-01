@@ -89,3 +89,7 @@ sca_reports/
 sysinfo.txt
 __pycache__/
 *.pyc
+
+# bundled decompiler / Java runtime (downloaded by installer/build_installers.sh)
+tools/
+webdata/

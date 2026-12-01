@@ -1,0 +1,10 @@
+spring:
+  datasource:
+    url: jdbc:postgresql://db.bank.local:5432/core?sslmode=disable
+    username: core
+    password: Yaml@Pass1
+    backup-password: ${BACKUP_PASS}
+server:
+  ssl:
+    enabled: false
+    protocol: TLSv1.1

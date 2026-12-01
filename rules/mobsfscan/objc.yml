@@ -1,0 +1,63 @@
+# High-severity (ERROR) rules taken from mobsfscan 1.2.0 (github.com/MobSF/mobsfscan, LGPL-3.0).
+# WARNING / INFO rules are left out on purpose (too many false positives).
+rules:
+- id: mobsfscan-ios-self-signed-ssl
+  languages:
+  - generic
+  severity: ERROR
+  message: App allows self signed or invalid SSL certificates. App is vulnerable to MITM attacks.
+  paths:
+    include:
+    - '*.m'
+    - '*.mm'
+    - '*.swift'
+    - '*.h'
+  metadata:
+    masvs: network-3
+    owasp-mobile: m3
+    cwe: cwe-295
+    reference: https://github.com/MobSF/owasp-mstg/blob/master/Document/0x06g-Testing-Network-Communication.md#testing-custom-certificate-stores-and-certificate-pinning-mstg-network-3-and-mstg-network-4
+    confidence: HIGH
+    source: mobsfscan 1.2.0 (LGPL-3.0)
+  pattern-regex: canAuthenticateAgainstProtectionSpace|continueWithoutCredentialForAuthenticationChallenge|kCFStreamSSLAllowsExpiredCertificates|kCFStreamSSLAllowsAnyRoot|kCFStreamSSLAllowsExpiredRoots|validatesSecureCertificate\s*=\s*(no|NO)|allowInvalidCertificates\s*=\s*(YES|yes)
+- id: mobsfscan-ios-webview-ignore-ssl
+  languages:
+  - generic
+  severity: ERROR
+  message: UIWebView in App ignore SSL errors and accept any SSL Certificate. App is vulnerable to MITM attacks.
+  paths:
+    include:
+    - '*.m'
+    - '*.mm'
+    - '*.swift'
+    - '*.h'
+  metadata:
+    masvs: network-3
+    owasp-mobile: m3
+    cwe: cwe-295
+    reference: https://github.com/MobSF/owasp-mstg/blob/master/Document/0x05g-Testing-Network-Communication.md#webview-server-certificate-verification
+    confidence: HIGH
+    source: mobsfscan 1.2.0 (LGPL-3.0)
+  pattern-regex: setAllowsAnyHTTPSCertificate:\s*YES|allowsAnyHTTPSCertificateForHost|loadingUnvalidatedHTTPSPage\s*=\s*(YES|yes)
+- id: mobsfscan-ios-aes-ecb
+  languages:
+  - generic
+  severity: ERROR
+  message: The App uses ECB mode in Cryptographic encryption algorithm. ECB mode is known to be weak as it results in the
+    same ciphertext for identical blocks of plaintext.
+  paths:
+    include:
+    - '*.m'
+    - '*.mm'
+    - '*.swift'
+    - '*.h'
+  metadata:
+    cwe: cwe-327
+    masvs: crypto-3
+    owasp-mobile: m5
+    reference: https://github.com/MobSF/owasp-mstg/blob/master/Document/0x04g-Testing-Cryptography.md#weak-block-cipher-mode
+    confidence: HIGH
+    source: mobsfscan 1.2.0 (LGPL-3.0)
+  patterns:
+  - pattern-regex: kCCOptionECBMode
+  - pattern-regex: kCCAlgorithmAES

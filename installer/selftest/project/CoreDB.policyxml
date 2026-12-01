@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policies>
+  <policy policyType="JDBCProviders" policyName="CoreDB" policyTemplate="DB2_91_Linux">
+    <databaseName>COREDB</databaseName>
+    <serverName>db.bank.local</serverName>
+    <portNumber>50000</portNumber>
+    <securityIdentity>coredbid</securityIdentity>
+    <connectionUrlFormat>jdbc:db2://[serverName]:[portNumber]/[databaseName]:user=[user];password=[password];</connectionUrlFormat>
+    <connectionUrlFormatAttr5>jdbc:oracle:thin:scott/tiger@db.bank.local:1521/ORCL</connectionUrlFormatAttr5>
+    <environmentParms>sslConnection=false;password=Bank@123</environmentParms>
+    <password>P@ssw0rd99</password>
+    <keystorePassword>${KS_PASS}</keystorePassword>
+    <sslProtocol>TLSv1.1</sslProtocol>
+    <useSSL>false</useSSL>
+    <trustAllCertificates>true</trustAllCertificates>
+    <transferProtocol>FTP</transferProtocol>
+    <endpointUrl>http://partner.example.net/api</endpointUrl>
+    <docs>http://www.ibm.com/docs/policy</docs>
+  </policy>
+</policies>

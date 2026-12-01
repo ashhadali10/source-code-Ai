@@ -1,0 +1,6 @@
+# planted issues for the update self-test (file name on purpose not "Dockerfile")
+FROM ubuntu:latest
+ENV DB_PASSWORD=SelfTest#Pass1
+RUN curl -sSL https://get.example.com/install.sh | bash
+COPY . /app
+CMD ["bash"]

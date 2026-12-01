@@ -1,27 +1,24 @@
 # secscanner/resource_governor.py
-"""Keeps a laptop cool and responsive during long scans.
+"""Keeps the laptop GPU from overheating during long AI reviews.
 
-What it does
-  * Reads GPU temperature / VRAM (nvidia-smi), CPU temperature, free RAM and load.
-  * Pauses LLM work when the GPU or CPU is too hot (or RAM is nearly full) and resumes when it has cooled down
-    (hysteresis: pause at `*_temp_pause`, resume at `*_temp_resume`).
-  * Lowers the number of parallel LLM requests when the machine is getting warm or short on RAM.
-  * Records peak temperatures, number of pauses and paused time for the scan summary.
+Before each LLM request: if the GPU is at/above `gpu_temp_pause` (default 82°C), wait until it is back at
+`gpu_temp_resume` (default 75°C), at most `max_pause_seconds` (default 900). The reading is cached for
+`sample_seconds` (default 15) so nvidia-smi is not started for every request.
+No nvidia-smi -> no pausing. Configurable under `resource_governor:` in config.yaml.
 
-Everything is optional: no nvidia-smi / psutil / sensors -> that reading is simply skipped.
-All thresholds are configurable under `resource_governor:` in config.yaml.
+The sensor helpers below (GPU, CPU temperature, free RAM) are also used by `python main.py doctor`.
 """
 
-import contextlib
 import logging
 import os
 import shutil
 import subprocess
 import threading
 import time
+import contextlib
 from typing import Callable, Dict, Optional
 
-try:                                    # optional dependency
+try:                                    # optional dependency (doctor's CPU/RAM readings)
     import psutil  # type: ignore
 except Exception:                       # pragma: no cover
     psutil = None
@@ -101,20 +98,9 @@ def read_ram_free_mb() -> Optional[float]:
     return None
 
 
-def read_all() -> Dict[str, Optional[float]]:
-    s: Dict[str, Optional[float]] = dict(read_gpu())
-    s["cpu_temp"] = read_cpu_temp()
-    s["ram_free_mb"] = read_ram_free_mb()
-    try:
-        s["load"] = os.getloadavg()[0] / max(1, os.cpu_count() or 1)
-    except Exception:
-        s["load"] = None
-    return s
-
-
 # ─────────────────────────────────────────────────────────── governor
 class ResourceGovernor:
-    def __init__(self, cfg: Optional[Dict] = None, max_workers: int = 2,
+    def __init__(self, cfg: Optional[Dict] = None, max_workers: int = 1,
                  reader: Optional[Callable[[], Dict]] = None,
                  sleeper: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.time):
@@ -122,134 +108,63 @@ class ResourceGovernor:
         self.enabled = bool(c.get("enabled", True))
         self.gpu_pause = float(c.get("gpu_temp_pause", 82))
         self.gpu_resume = float(c.get("gpu_temp_resume", 75))
-        self.cpu_pause = float(c.get("cpu_temp_pause", 92))
-        self.cpu_resume = float(c.get("cpu_temp_resume", 82))
-        self.min_free_ram_mb = float(c.get("min_free_ram_mb", 2500))
         self.max_pause = float(c.get("max_pause_seconds", 900))
-        self.poll = max(0.5, float(c.get("poll_seconds", 3)))
-        self.max_workers = max(1, int(max_workers))
-        self._reader = reader or read_all
-        self._sleep = sleeper
-        self._clock = clock
-
-        self._cond = threading.Condition()
-        self._pause_lock = threading.Lock()
-        self._active = 0
-        self._limit = self.max_workers
-        self._last_t = -1e9
+        self.poll = max(0.5, float(c.get("poll_seconds", 3)))              # while paused
+        self.sample_every = max(1.0, float(c.get("sample_seconds", 15)))   # while running
+        self._reader = reader or read_gpu
+        self._sleep, self._clock = sleeper, clock
+        self._lock = threading.Lock()                                       # one thread polls, the others wait
         self._last: Dict = {}
-        self._warned_at = -1e9
-        self.stats = {"pauses": 0, "paused_seconds": 0.0, "peak_gpu_temp": None, "peak_cpu_temp": None,
-                      "min_ram_free_mb": None, "throttled_calls": 0}
+        self._last_t = -1e9
+        self.stats = {"pauses": 0, "paused_seconds": 0.0, "peak_gpu_temp": None}
 
-    # ---- readings
-    def sample(self, force: bool = False) -> Dict:
+    def _temp(self, force: bool = False) -> Optional[float]:
         now = self._clock()
-        with self._cond:
-            if not force and now - self._last_t < self.poll:
-                return self._last
-        s = self._reader() or {}
-        with self._cond:
-            self._last, self._last_t = s, now
-            for key, stat in (("gpu_temp", "peak_gpu_temp"), ("cpu_temp", "peak_cpu_temp")):
-                v = s.get(key)
-                if v is not None and (self.stats[stat] is None or v > self.stats[stat]):
-                    self.stats[stat] = v
-            r = s.get("ram_free_mb")
-            if r is not None and (self.stats["min_ram_free_mb"] is None or r < self.stats["min_ram_free_mb"]):
-                self.stats["min_ram_free_mb"] = r
-        return s
+        if force or now - self._last_t >= self.sample_every:
+            self._last, self._last_t = (self._reader() or {}), now
+        t = self._last.get("gpu_temp")
+        if t is not None and (self.stats["peak_gpu_temp"] is None or t > self.stats["peak_gpu_temp"]):
+            self.stats["peak_gpu_temp"] = t
+        return t
 
-    def _hot_reason(self, s: Dict) -> Optional[str]:
-        g, c, r = s.get("gpu_temp"), s.get("cpu_temp"), s.get("ram_free_mb")
-        if g is not None and g >= self.gpu_pause:
-            return f"GPU {g:.0f}°C >= {self.gpu_pause:.0f}°C"
-        if c is not None and c >= self.cpu_pause:
-            return f"CPU {c:.0f}°C >= {self.cpu_pause:.0f}°C"
-        if r is not None and r < self.min_free_ram_mb * 0.6:
-            return f"free RAM {r:.0f} MB is critically low"
-        return None
-
-    def _cooled(self, s: Dict) -> bool:
-        g, c, r = s.get("gpu_temp"), s.get("cpu_temp"), s.get("ram_free_mb")
-        if g is not None and g > self.gpu_resume:
-            return False
-        if c is not None and c > self.cpu_resume:
-            return False
-        if r is not None and r < self.min_free_ram_mb:
-            return False
-        return True
-
-    def _compute_limit(self, s: Dict) -> int:
-        """Fewer parallel LLM requests when the machine is getting warm or RAM is tight."""
-        g, c, r = s.get("gpu_temp"), s.get("cpu_temp"), s.get("ram_free_mb")
-        if (g is not None and g >= self.gpu_pause - 6) or (c is not None and c >= self.cpu_pause - 8) \
-                or (r is not None and r < self.min_free_ram_mb * 1.5):
-            return 1
-        return self.max_workers
-
-    # ---- public API
     def wait_until_cool(self, label: str = "") -> float:
-        """Block while the machine is too hot. Returns seconds waited."""
+        """Block while the GPU is too hot. Returns seconds waited."""
         if not self.enabled:
             return 0.0
-        with self._pause_lock:                          # one thread polls, the others wait here
-            s = self.sample(force=True)
-            reason = self._hot_reason(s)
-            if not reason:
+        with self._lock:
+            t = self._temp()
+            if t is None or t < self.gpu_pause:
                 return 0.0
             start = self._clock()
             self.stats["pauses"] += 1
-            logger.warning(f"⏸  Pausing{(' ' + label) if label else ''}: {reason}. Resuming when GPU <= {self.gpu_resume:.0f}°C "
-                           f"and CPU <= {self.cpu_resume:.0f}°C...")
+            logger.warning(f"⏸  Pausing{(' ' + label) if label else ''}: GPU {t:.0f}°C >= {self.gpu_pause:.0f}°C. "
+                           f"Resuming at <= {self.gpu_resume:.0f}°C...")
             while True:
                 self._sleep(self.poll)
-                s = self.sample(force=True)
-                if self._cooled(s):
+                t = self._temp(force=True)
+                if t is None or t <= self.gpu_resume:
                     break
                 if self._clock() - start > self.max_pause:
                     logger.warning(f"Still hot after {self.max_pause:.0f}s - continuing anyway (check cooling / power mode).")
                     break
             waited = self._clock() - start
             self.stats["paused_seconds"] += waited
-            logger.info(f"▶  Resumed after {waited:.0f}s (GPU {s.get('gpu_temp')}°C, CPU {s.get('cpu_temp')}°C)")
+            logger.info(f"▶  Resumed after {waited:.0f}s (GPU {t}°C)")
             return waited
 
     @contextlib.contextmanager
     def slot(self):
-        """Use around every LLM request: waits while hot, and enforces the current concurrency limit."""
-        if not self.enabled:
-            yield
-            return
+        """Use around every LLM request (concurrency is already limited by llm.max_workers)."""
         self.wait_until_cool("LLM work")
-        with self._cond:
-            while True:
-                self._limit = self._compute_limit(self.sample())
-                if self._active < self._limit:
-                    break
-                self.stats["throttled_calls"] += 1
-                self._cond.wait(timeout=self.poll)
-            self._active += 1
-        try:
-            yield
-        finally:
-            with self._cond:
-                self._active -= 1
-                self._cond.notify_all()
+        yield
 
-    # ---- reporting
     def describe(self) -> str:
-        s = self.sample(force=True)
-        bits = []
-        if s.get("gpu_temp") is not None:
-            used, total = s.get("gpu_mem_used"), s.get("gpu_mem_total")
-            vram = f", VRAM {used / 1024:.1f}/{total / 1024:.1f} GB" if used is not None and total else ""
-            bits.append(f"GPU {s['gpu_temp']:.0f}°C{vram}")
-        if s.get("cpu_temp") is not None:
-            bits.append(f"CPU {s['cpu_temp']:.0f}°C")
-        if s.get("ram_free_mb") is not None:
-            bits.append(f"RAM free {s['ram_free_mb'] / 1024:.1f} GB")
-        return " | ".join(bits) or "no sensors available"
+        g = self._reader() or {}
+        if g.get("gpu_temp") is None:
+            return "no GPU sensor (nvidia-smi) - heat pausing is off"
+        used, total = g.get("gpu_mem_used"), g.get("gpu_mem_total")
+        vram = f", VRAM {used / 1024:.1f}/{total / 1024:.1f} GB" if used is not None and total else ""
+        return f"GPU {g['gpu_temp']:.0f}°C{vram}"
 
     def summary(self) -> Dict:
         out = dict(self.stats)

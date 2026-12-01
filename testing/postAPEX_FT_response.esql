@@ -1,0 +1,12 @@
+
+
+CREATE COMPUTE MODULE postAPEX_FT_response
+	CREATE FUNCTION Main() RETURNS BOOLEAN
+	BEGIN
+		
+		SET OutputRoot.JSON.Data = InputRoot.JSON.Data;
+		
+		RETURN TRUE;
+	END;
+
+END MODULE;

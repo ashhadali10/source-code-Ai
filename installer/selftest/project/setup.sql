@@ -1,0 +1,3 @@
+CREATE USER reporting IDENTIFIED BY Rep0rt2024;
+GRANT SELECT ON accounts TO PUBLIC;
+GRANT SELECT ON accounts TO reporting;

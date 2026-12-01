@@ -1,0 +1,12 @@
+
+
+CREATE COMPUTE MODULE Disbursement_FT_SetEnv
+	CREATE FUNCTION Main() RETURNS BOOLEAN
+	BEGIN
+		
+		SET Environment.variables.module.key='funds'; 
+		
+		RETURN TRUE;
+	END;
+
+END MODULE;

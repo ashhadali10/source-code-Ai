@@ -1,7 +1,15 @@
+import os
 import sys
 import argparse
 import logging
 from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parent
+
+# security tools shipped with the update package (trivy, gitleaks, hadolint): same tested versions everywhere
+_TOOLS_BIN = APP_DIR / "tools" / "bin"
+if _TOOLS_BIN.is_dir():
+    os.environ["PATH"] = str(_TOOLS_BIN) + os.pathsep + os.environ.get("PATH", "")
 
 from rules_loader import setup_environment
 from config import load_config
@@ -10,6 +18,7 @@ from commands.validate import cmd_validate
 from commands.history import cmd_history
 from commands.export import cmd_export
 from commands.tools import cmd_tools
+from commands.update_rules import cmd_update_rules
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -40,6 +49,7 @@ Examples:
   python main.py scan ./myproject --ai critical
   python main.py scan ./myproject --ai medium --ai-minutes 30
   python main.py scan ./myproject --ai-menu         # shows a menu
+  python main.py scan ./myproject --sca-only        # only dependencies (SCA report + SBOM), fast
 Dependency (SCA) and secret findings are always decided by rules, never by the AI.
 Check that Ollama and your model are ready with:  python main.py doctor
 """
@@ -63,8 +73,37 @@ def choose_ai_level() -> str:
         print("  Please type a number from 1 to 4.")
 
 
+def _run_from_app_dir(args) -> bool:
+    """config.yaml, rules/, reports/ and the database are relative to the scanner folder. When started from
+    another folder (installed `secscanner` command), make the user's path arguments absolute, then move there."""
+    if Path.cwd().resolve() == APP_DIR:
+        return False
+    explicit_config = any(a == "--config" or a.startswith("--config=") for a in sys.argv[1:])
+    for key, val in vars(args).items():
+        if key == "config" and not explicit_config:
+            continue
+        if isinstance(val, str) and val and not os.path.isabs(val) and os.path.exists(val):
+            setattr(args, key, os.path.abspath(val))
+        elif isinstance(val, list):
+            setattr(args, key, [os.path.abspath(v) if isinstance(v, str) and v and not os.path.isabs(v)
+                                and os.path.exists(v) else v for v in val])
+    os.chdir(APP_DIR)
+    return True
+
+
+def _absolute_output_dirs(config) -> None:
+    """Print report locations the user can open from any folder."""
+    rep = config.get("reporting") or {}
+    if rep.get("output_dir"):
+        rep["output_dir"] = str((APP_DIR / rep["output_dir"]).resolve())
+    t = config.get("trivy") or {}
+    if t.get("sbom_output_dir"):
+        t["sbom_output_dir"] = str((APP_DIR / t["sbom_output_dir"]).resolve())
+    if isinstance(t.get("sbom"), dict) and t["sbom"].get("output_dir"):
+        t["sbom"]["output_dir"] = str((APP_DIR / t["sbom"]["output_dir"]).resolve())
+
+
 def main():
-    setup_environment()
 
     parser = argparse.ArgumentParser(
         description="Professional Local Source-Code Security Scanner",
@@ -88,6 +127,13 @@ def main():
     scan_p.add_argument("--no-cache", action="store_true", help="Ignore caches and rescan everything")
     scan_p.add_argument("--ai-minutes", type=float, default=None,
                         help="Stop AI review after N minutes; the rest is queued for the next scan")
+    scan_p.add_argument("--severity", default=None, metavar="LIST",
+                        help="Report only these severities, e.g. high  or  critical,high  (revalidation of one level)")
+    scan_p.add_argument("--revalidate", default=None, metavar="IDS",
+                        help="Revalidation: check only these finding ids (FIND-..., comma separated). Each one is "
+                             "reported as Fixed or Not fixed")
+    scan_p.add_argument("--sca-only", action="store_true",
+                        help="Only the dependency (SCA) scan + SBOM: no Semgrep, Gitleaks, Hadolint, Dockerfile checks or AI")
     scan_p.add_argument("--profile", choices=["quick", "balanced", "deep"], default=None,
                         help="quick = no AI | balanced = config defaults | deep = no AI time limit, second opinion on")
 
@@ -113,15 +159,29 @@ def main():
     subparsers.add_parser("tools", help="Check installed security tools")
     subparsers.add_parser("doctor", help="Check tools, Ollama/GPU, models and config")
     subparsers.add_parser("config", help="Show current configuration")
+    subparsers.add_parser("update-rules", help="Save the Semgrep registry rule packs locally (offline, repeatable scans)")
 
     args = parser.parse_args()
+    moved = _run_from_app_dir(args)
+    if any(a == "--config" or a.startswith("--config=") for a in sys.argv[1:]) and not Path(args.config).is_file():
+        parser.error(f"config file not found: {args.config}")      # never fall back to defaults silently
+    setup_environment()          # after the move: creates rules/ and config.yaml in the scanner folder
 
     if not args.command or args.command == "config":
         print(Path("config.yaml").read_text(encoding="utf-8"))
         sys.exit(0)
 
     config = load_config(args.config)
+    if moved:
+        _absolute_output_dirs(config)
     if args.command == "scan":
+        if getattr(args, "sca_only", False):
+            config.setdefault("tools", {}).update({"semgrep": False, "gitleaks": False, "hadolint": False, "trivy": True})
+            config.setdefault("trivy", {}).setdefault("misconfig", {})["enabled"] = False
+            config["trivy"].setdefault("sca", {})["enabled"] = True
+            import utils
+            utils.apply_scan_settings(config)
+            args.no_ai = True
         prof = getattr(args, "profile", None)
         if prof == "quick":
             args.no_ai = True
@@ -130,7 +190,6 @@ def main():
             config.setdefault("ai_triage", {})["max_findings"] = 0
         if getattr(args, "no_ai", False):
             config.setdefault("ai_mode", {})["finding_reviewer"] = False
-            config["ai_mode"]["vulnerability_finder"] = False
         elif getattr(args, "ai", None) is not None or getattr(args, "ai_menu", False):
             level = choose_ai_level() if args.ai_menu else args.ai
             if level in AI_LEVELS:
@@ -151,6 +210,7 @@ def main():
         "export": cmd_export,
         "tools": cmd_tools,
         "doctor": cmd_tools,
+        "update-rules": cmd_update_rules,
     }
 
     if args.command == "validate" and not args.target and not args.all_open:

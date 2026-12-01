@@ -1,19 +1,24 @@
+import json
 import re
 import os
+import shutil
+import functools
 import subprocess
 import fnmatch
-import yaml
 import logging
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
 # ────────────────────────────────────────────────────
-# DEFAULTS (overridden by scan_rules.yaml)
+# DEFAULTS (overridden by config.yaml: filters / semgrep / trivy)
 # ────────────────────────────────────────────────────
 
-DEFAULT_INCLUDE_EXT = {'.js', '.jsx', '.ts', '.tsx', '.vue', '.java', '.cs', '.esql'}
+DEFAULT_INCLUDE_EXT = {'.js', '.jsx', '.ts', '.tsx', '.vue', '.java', '.cs', '.esql',
+                       '.msgflow', '.subflow', '.cmf', '.policyxml', '.txt',
+                       '.sql', '.properties', '.yml', '.yaml', '.xml', '.wsdl', '.html', '.htm',
+                       '.kt', '.kts', '.swift', '.m', '.mm'}
 DEFAULT_EXCLUDE_EXT = {
     '.json', '.env', '.lock', '.map', '.md', '.txt', '.html', '.css',
     '.scss', '.yml', '.yaml', '.xml', '.svg', '.png', '.jpg', '.jpeg',
@@ -30,13 +35,13 @@ DEFAULT_EXCLUDED_DIRS = {
     '.scanner_cache', '.scanner_data', 'reports'
 }
 
-# Runtime globals (populated by load_scan_rules)
+# Runtime globals (populated by apply_scan_settings, called from config.load_config)
 _SEMGREP_INCLUDE_EXT: set = set(DEFAULT_INCLUDE_EXT)
 _SEMGREP_EXCLUDE_EXT: set = set(DEFAULT_EXCLUDE_EXT)
 _SEMGREP_EXCLUDE_FILES: set = set(DEFAULT_EXCLUDE_FILES)
 _SCAN_EXCLUDED_DIRS: set = set(DEFAULT_EXCLUDED_DIRS)
 
-# ── file routing (configured under `filters:` in scan_rules.yaml) ──
+# ── file routing (configured under `filters:` in config.yaml) ──
 DEFAULT_MANIFESTS = {
     'package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml',
     'pom.xml', 'build.gradle', 'build.gradle.kts', 'gradle.lockfile', 'packages.config',
@@ -63,35 +68,24 @@ _DOCKER_PATTERNS: list = ['dockerfile', 'dockerfile.*', 'dockerfile-*', 'dockerf
 _DOCKER_NEVER: set = {'.dockerignore', 'dockerfile.md', 'dockerfile.txt'}
 
 _TRIVY_DOCKER_NAMES: set = {"dockerfile"}
-_TRIVY_DOCKER_SEARCH_DIRS: list = ["."]
 _TRIVY_MISCONFIG_ENABLED: bool = True
 _TRIVY_SCA_ENABLED: bool = True
 _TRIVY_SBOM_ENABLED: bool = True
-_TRIVY_SCA_TARGET: str = "."
 
 _EXCLUDE = {"enabled": False, "paths": [], "extensions": [], "rules": []}
 
 
 # ────────────────────────────────────────────────────
-# LOAD SCAN RULES FROM scan_rules.yaml
+# SCAN SETTINGS (filters / semgrep / trivy sections of config.yaml)
 # ────────────────────────────────────────────────────
 
-def load_scan_rules(path: str = "scan_rules.yaml") -> None:
-    """Load scan_rules.yaml into globals."""
+def apply_scan_settings(cfg: Dict[str, Any]) -> None:
+    """Load the filters / semgrep / trivy sections of the merged config into module globals."""
     global _SEMGREP_INCLUDE_EXT, _SEMGREP_EXCLUDE_EXT, _SEMGREP_EXCLUDE_FILES
     global _SCAN_EXCLUDED_DIRS
-    global _TRIVY_DOCKER_NAMES, _TRIVY_DOCKER_SEARCH_DIRS
-    global _TRIVY_MISCONFIG_ENABLED, _TRIVY_SCA_ENABLED, _TRIVY_SBOM_ENABLED, _TRIVY_SCA_TARGET
-
-    p = Path(path)
-    if not p.exists():
-        logger.info(f"ℹ️  {path} not found — using default scan rules.")
-        return
-    try:
-        cfg = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-    except Exception as e:
-        logger.warning(f"Could not parse {path}: {e} — using defaults.")
-        return
+    global _TRIVY_DOCKER_NAMES
+    global _TRIVY_MISCONFIG_ENABLED, _TRIVY_SCA_ENABLED, _TRIVY_SBOM_ENABLED
+    cfg = cfg or {}
 
     # Semgrep
     sg = cfg.get("semgrep") or {}
@@ -128,17 +122,14 @@ def load_scan_rules(path: str = "scan_rules.yaml") -> None:
     mc = tv.get("misconfig") or {}
     if mc.get("target_filenames"):
         _TRIVY_DOCKER_NAMES = {str(n).lower() for n in mc["target_filenames"]}
-    if mc.get("search_dirs"):
-        _TRIVY_DOCKER_SEARCH_DIRS = list(mc["search_dirs"])
     _TRIVY_MISCONFIG_ENABLED = bool(mc.get("enabled", True))
     sca = tv.get("sca") or {}
     _TRIVY_SCA_ENABLED = bool(sca.get("enabled", True))
-    _TRIVY_SCA_TARGET = str(sca.get("scan_target", "."))
     sbom = tv.get("sbom") or {}
     _TRIVY_SBOM_ENABLED = bool(sbom.get("enabled", True))
 
-    logger.info(
-        f"📋 Scan Rules loaded — Semgrep extensions: {sorted(_SEMGREP_INCLUDE_EXT)} | "
+    logger.debug(
+        f"Scan settings — Semgrep extensions: {sorted(_SEMGREP_INCLUDE_EXT)} | "
         f"Trivy: misconfig={_TRIVY_MISCONFIG_ENABLED}, sca={_TRIVY_SCA_ENABLED}, "
         f"sbom={_TRIVY_SBOM_ENABLED}"
     )
@@ -158,14 +149,49 @@ def _glob_any(name: str, patterns) -> bool:
     return any(fnmatch.fnmatch(name, p) for p in patterns)
 
 
-def is_dockerfile(file_path: Path) -> bool:
-    """Dockerfile, Dockerfile.prod, Dockerfile-api, api.Dockerfile, Containerfile ... but never .dockerignore."""
-    name = file_path.name.lower()
-    if name in _DOCKER_NEVER or name.endswith(('.dockerignore', '.md', '.txt', '.json', '.yml', '.yaml')):
+_DOCKER_INSTR = re.compile(r"^(FROM|RUN|CMD|LABEL|EXPOSE|ENV|ADD|COPY|ENTRYPOINT|VOLUME|USER|WORKDIR|ARG|ONBUILD|"
+                           r"STOPSIGNAL|HEALTHCHECK|SHELL|MAINTAINER)\b", re.I)
+_NOT_DOCKER_EXT = ('.dockerignore', '.md', '.txt', '.json', '.yml', '.yaml', '.sh', '.ps1', '.bat', '.cmd', '.py',
+                   '.js', '.ts', '.java', '.cs', '.xml', '.html', '.log', '.csv', '.properties', '.ini', '.toml')
+
+
+def _looks_like_dockerfile(file_path: Path) -> bool:
+    """Content check for Dockerfiles with an unusual name (Docker, build.docker, prod-image ...): the first
+    instruction is FROM (or ARG then FROM) and at least two Dockerfile instructions follow."""
+    try:
+        if file_path.stat().st_size > 512 * 1024:
+            return False
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+            head = fh.read(8192)
+    except OSError:
         return False
-    if name in _TRIVY_DOCKER_NAMES:
+    instr = [ln.strip() for ln in head.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if not instr or not re.match(r"^(FROM|ARG)\s", instr[0], re.I):
+        return False
+    if not any(re.match(r"^FROM\s+\S", ln, re.I) for ln in instr[:40]):
+        return False
+    return sum(1 for ln in instr[:60] if _DOCKER_INSTR.match(ln)) >= 3
+
+
+def is_dockerfile(file_path: Path) -> bool:
+    """Dockerfile, Dockerfile.prod, Dockerfile-api, api.Dockerfile, Containerfile ... but never .dockerignore.
+    Other names that contain 'docker' / 'container', or have no extension (Docker, build.docker, imagefile),
+    count when their content is a Dockerfile."""
+    name = file_path.name.lower()
+    if name in _DOCKER_NEVER or name.endswith(_NOT_DOCKER_EXT) or COMPOSE_NAME_RE.match(name):
+        return False
+    if name in _TRIVY_DOCKER_NAMES or _glob_any(name, _DOCKER_PATTERNS):
         return True
-    return _glob_any(name, _DOCKER_PATTERNS)
+    if "docker" in name or "container" in name or "." not in name:
+        return _looks_like_dockerfile(file_path)
+    return False
+
+
+COMPOSE_NAME_RE = re.compile(r"^(docker-)?compose([._-][\w.-]+)?\.ya?ml$", re.I)
+
+
+def is_compose_file(file_path: Path) -> bool:
+    return bool(COMPOSE_NAME_RE.match(file_path.name))
 
 
 def classify_path(file_path: Path) -> str:
@@ -204,8 +230,11 @@ def _looks_generated(path: Path) -> bool:
 
 
 def is_semgrep_target(file_path: Path) -> bool:
-    """True if Semgrep should scan this file (source role, not too big, not generated)."""
-    if classify_path(file_path) != "source":
+    """True if Semgrep should scan this file (source role, not too big, not generated).
+    Config files (application.properties, application.yml, docker-compose.yml ...) are scanned too when their
+    extension is in semgrep.include_extensions - that is where TLS / credential settings live."""
+    role = classify_path(file_path)
+    if role != "source" and not (role == "config" and _matches_any_ext(file_path.name.lower(), _SEMGREP_INCLUDE_EXT)):
         return False
     try:
         if file_path.stat().st_size > _MAX_FILE_KB * 1024:
@@ -306,10 +335,21 @@ def mask_secrets(text: str) -> str:
 # CODE CONTEXT
 # ────────────────────────────────────────────────────
 
+@functools.lru_cache(maxsize=512)
+def _read_lines_cached(file_path: str, mtime_ns: int, size: int) -> tuple:
+    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+        return tuple(f.readlines())
+
+
+def read_lines(file_path: str) -> tuple:
+    """File lines, read once per (path, mtime, size): many findings in one file cost one read."""
+    st = os.stat(file_path)
+    return _read_lines_cached(str(file_path), st.st_mtime_ns, st.st_size)
+
+
 def extract_security_context(file_path: str, line: int, context_lines: int = 10) -> Dict[str, Any]:
     try:
-        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-            lines = f.readlines()
+        lines = read_lines(file_path)
         if not lines:
             return {"snippet": "Empty file", "function_start": line, "line": line}
         line = max(1, min(line, len(lines)))
@@ -327,6 +367,40 @@ def extract_security_context(file_path: str, line: int, context_lines: int = 10)
 # ────────────────────────────────────────────────────
 # FILE DISCOVERY (per-scanner)
 # ────────────────────────────────────────────────────
+
+def walk_project(target_dir: str) -> Dict[str, List[Path]]:
+    """ONE walk of the project, shared by every scanner (was 4-6 separate walks).
+
+    all          every file outside the excluded dir NAMES (Trivy also sees files under exclude.paths)
+    semgrep      Semgrep targets          (same result as get_semgrep_files)
+    dockerfiles  real Dockerfiles         (same result as get_dockerfiles)
+    """
+    target = Path(target_dir).resolve()
+    out: Dict[str, List[Path]] = {"all": [], "semgrep": [], "dockerfiles": []}
+    if not target.exists():
+        return out
+    if target.is_file():
+        out["all"] = [target]
+        out["semgrep"] = get_semgrep_files(str(target))
+        out["dockerfiles"] = get_dockerfiles(str(target))
+        return out
+    path_excluded_dirs: set = set()          # dirs hit by exclude.paths: walked (for Trivy) but never Semgrep targets
+    for root, dirs, filenames in os.walk(target):
+        dirs[:] = [d for d in dirs if d not in _SCAN_EXCLUDED_DIRS]
+        root_excl = root in path_excluded_dirs
+        for d in dirs:
+            full = str(Path(root) / d)
+            if root_excl or is_path_excluded(full + "/"):
+                path_excluded_dirs.add(full)
+        for fname in filenames:
+            fpath = Path(root) / fname
+            out["all"].append(fpath)
+            if is_dockerfile(fpath):
+                out["dockerfiles"].append(fpath)
+            if not root_excl and is_semgrep_target(fpath) and not is_path_excluded(str(fpath)):
+                out["semgrep"].append(fpath)
+    return out
+
 
 def get_semgrep_files(target_dir: str) -> List[Path]:
     """Files for Semgrep — sirf included extensions."""
@@ -379,11 +453,32 @@ def gitleaks_allow_paths() -> List[str]:
     for g in list(_SKIP_GLOBS) + list(_TEMPLATE_PATTERNS):
         pats.append(r"(^|/)" + re.escape(g).replace(r"\*", "[^/]*") + "$")
     pats += [r"(^|/)" + re.escape(d) + "/" for d in sorted(_SCAN_EXCLUDED_DIRS)]
+    pats.append(r"(^|/)native_decompiled/")          # Ghidra pseudo-C of a mobile app (reported by the Ghidra engine)
     return pats
 
 
+BUILD_OUTPUT_DIRS = ("bin", "target", "build", "dist", "out", "packages")
+
+
+def include_build_dirs(names=BUILD_OUTPUT_DIRS) -> List[str]:
+    """For a package archive (.zip / .rar / .jar given as the target): the build-output folders hold the very
+    files we want (DLLs in bin/, jars in target/ or dist/), so they are scanned for this run.
+    Returns the names that were re-included."""
+    global _SCAN_EXCLUDED_DIRS
+    back = sorted(set(names) & set(_SCAN_EXCLUDED_DIRS))
+    _SCAN_EXCLUDED_DIRS = set(_SCAN_EXCLUDED_DIRS) - set(names)
+    return back
+
+
 def scan_exclude_dirs() -> List[str]:
-    return sorted(_SCAN_EXCLUDED_DIRS)
+    """Fail-safe: returns the excluded dirs (never raises NameError)."""
+    try:
+        return sorted(_SCAN_EXCLUDED_DIRS)
+    except NameError:
+        # _SCAN_EXCLUDED_DIRS not initialized yet -> use default
+        return sorted(DEFAULT_EXCLUDED_DIRS)
+    except Exception:
+        return sorted(DEFAULT_EXCLUDED_DIRS)
 
 
 def get_dockerfiles(target_dir: str) -> List[Path]:
@@ -412,13 +507,17 @@ def get_target_files(target_dir: str) -> List[Path]:
 # COMMAND EXECUTION
 # ────────────────────────────────────────────────────
 
-def run_command(cmd: List[str], timeout: int = 300, low_priority: bool = False) -> Optional[Dict[str, Any]]:
-    """low_priority=True runs the tool with `nice` so the desktop stays responsive during heavy scans."""
+def run_command(cmd: List[str], timeout: int = 300, low_priority: bool = False,
+                env: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
+    """low_priority=True runs the tool with `nice` so the desktop stays responsive during heavy scans.
+    Output is always decoded as UTF-8 (bad bytes replaced), so a server with a non-UTF-8 locale or a tool that
+    prints binary data can never crash the decoding. Returns None on timeout / missing tool / start error."""
     try:
         if low_priority and tool_installed("nice"):
             cmd = ["nice", "-n", "10"] + cmd
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, shell=False)
-        return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=timeout, shell=False, env=env)
+        return {"returncode": result.returncode, "stdout": result.stdout or "", "stderr": result.stderr or ""}
     except subprocess.TimeoutExpired:
         logger.warning(f"Command timed out: {' '.join(cmd[:3])}")
         return None
@@ -430,10 +529,53 @@ def run_command(cmd: List[str], timeout: int = 300, low_priority: bool = False) 
         return None
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def parse_json_output(text: Optional[str], max_candidates: int = 50) -> Tuple[Optional[Any], str]:
+    """Parse a scanner's JSON output -> (object, "") or (None, reason). Never raises.
+
+    Tolerates what real tools print around the JSON: log lines before/after it, ANSI colour codes, a UTF-8 BOM,
+    trailing garbage. If the whole text is not JSON, the first JSON object/array found in it is used.
+    """
+    if text is None:
+        return None, "no output"
+    s = _ANSI_RE.sub("", text).lstrip("\ufeff").strip()
+    if not s:
+        return None, "empty output"
+    try:
+        return json.loads(s), ""
+    except (json.JSONDecodeError, ValueError) as e:
+        first_error = f"{e.msg} at line {e.lineno}" if isinstance(e, json.JSONDecodeError) else str(e)
+    decoder = json.JSONDecoder()
+    for i, m in enumerate(re.finditer(r"[\{\[]", s)):
+        if i >= max_candidates:
+            break
+        try:
+            obj, _end = decoder.raw_decode(s, m.start())
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(obj, dict) and obj or isinstance(obj, list):
+            return obj, ""
+    return None, f"no valid JSON in the output ({first_error}; first bytes: {s[:80]!r})"
+
+
+def read_json_report(path: Optional[Path], fallback_text: str = "") -> Tuple[Optional[Any], str]:
+    """JSON from the report file a tool wrote (preferred: never mixed with log output), else from its stdout."""
+    if path is not None:
+        try:
+            p = Path(path)
+            if p.is_file() and p.stat().st_size > 0:
+                return parse_json_output(p.read_text(encoding="utf-8", errors="replace"))
+        except OSError as e:
+            if not fallback_text:
+                return None, f"report file not readable: {e}"
+    return parse_json_output(fallback_text)
+
+
 def tool_installed(name: str) -> bool:
     try:
-        return subprocess.run(["which", name], stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL).returncode == 0
+        return shutil.which(name) is not None
     except Exception:
         return False
 

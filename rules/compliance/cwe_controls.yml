@@ -1,0 +1,52 @@
+# CWE -> control mapping for the reports (advisory: a starting point for your GRC team, not a certification).
+# nist: NIST SP 800-53 Rev.5 control IDs.  checklist: section of the OWASP Secure Coding Practices checklist.
+# masvs: OWASP MASVS (mobile) control when the finding is mobile.
+map:
+  "89":  {nist: "SI-10, SA-11",    checklist: "Database security: parameterized queries, least-privilege DB account"}
+  "79":  {nist: "SI-10, SI-15",    checklist: "Output encoding: contextual encoding of untrusted data"}
+  "78":  {nist: "SI-10, CM-7",     checklist: "General coding: no OS commands built from user input"}
+  "77":  {nist: "SI-10",           checklist: "Input validation: allow-list, reject on failure"}
+  "94":  {nist: "SI-10, SI-7",     checklist: "General coding: no dynamic execution of user data"}
+  "798": {nist: "IA-5, SC-12",     checklist: "Authentication: credentials in a secure store, never in code"}
+  "321": {nist: "SC-12, SC-13",    checklist: "Cryptographic practices: keys from a key store, not in code"}
+  "312": {nist: "SC-28, IA-5",     checklist: "Data protection: no sensitive data in clear text"}
+  "922": {nist: "SC-28, AC-3",     checklist: "Data protection: protect stored sensitive data"}
+  "327": {nist: "SC-13",           checklist: "Cryptographic practices: approved algorithms only",   masvs: "MASVS-CRYPTO-1"}
+  "330": {nist: "SC-13",           checklist: "Random numbers from the approved cryptographic generator"}
+  "295": {nist: "SC-8, SC-23",     checklist: "Communication security: valid certificates, no fallback",  masvs: "MASVS-NETWORK-1"}
+  "319": {nist: "SC-8, SC-13",     checklist: "Communication security: TLS for all sensitive traffic",    masvs: "MASVS-NETWORK-1"}
+  "502": {nist: "SI-10",           checklist: "General coding: do not deserialize untrusted data"}
+  "22":  {nist: "AC-3, SI-10",     checklist: "File management: no user data in file paths, allow-list files"}
+  "918": {nist: "SC-7, SI-10",     checklist: "Input validation: validate destinations of server requests"}
+  "611": {nist: "SI-10",           checklist: "Input validation: disable external entities in XML parsers"}
+  "601": {nist: "SI-10",           checklist: "Input validation: validate redirect targets"}
+  "352": {nist: "SC-23, AC-12",    checklist: "Session management: anti-CSRF tokens on state changes"}
+  "639": {nist: "AC-3, AC-6",      checklist: "Access control: check authorization on every object reference"}
+  "284": {nist: "AC-3, AC-6",      checklist: "Access control: enforce authorization on every request"}
+  "862": {nist: "AC-3",            checklist: "Access control: enforce authorization on every function"}
+  "863": {nist: "AC-3",            checklist: "Access control: enforce authorization on every function"}
+  "287": {nist: "IA-2, AC-7",      checklist: "Authentication: fail securely, lock out after failed attempts"}
+  "306": {nist: "IA-2, AC-14",     checklist: "Authentication: authentication required for all protected resources"}
+  "613": {nist: "AC-12, SC-23",    checklist: "Session management: session timeout, regenerate on login"}
+  "614": {nist: "SC-8, SC-23",     checklist: "Session management: Secure attribute on cookies"}
+  "1004": {nist: "SC-23",          checklist: "Session management: HttpOnly attribute on cookies"}
+  "1021": {nist: "SC-18, SI-10",   checklist: "System configuration: anti-framing headers"}
+  "693": {nist: "CM-6, SI-10",     checklist: "System configuration: security headers and secure defaults"}
+  "200": {nist: "AC-3, SC-4",      checklist: "Error handling: no sensitive information in responses"}
+  "209": {nist: "SI-11",           checklist: "Error handling: generic error messages, no stack traces"}
+  "532": {nist: "AU-3, AU-9",      checklist: "Logging: no sensitive data in logs", masvs: "MASVS-STORAGE-2"}
+  "538": {nist: "AC-3, CM-6",      checklist: "System configuration: remove unnecessary files and documentation"}
+  "540": {nist: "CM-6, SA-11",     checklist: "Data protection: remove comments that reveal internals"}
+  "489": {nist: "CM-7, SA-11",     checklist: "System configuration: remove test / debug code before deployment", masvs: "MASVS-RESILIENCE-4"}
+  "434": {nist: "SI-3, SI-10",     checklist: "File management: validate uploads by content, restrict types"}
+  "120": {nist: "SI-16",           checklist: "Memory management: check buffer boundaries"}
+  "134": {nist: "SI-10",           checklist: "General coding: fixed format strings"}
+  "400": {nist: "SC-5",            checklist: "General coding: limit resource consumption"}
+  "16":  {nist: "CM-6",            checklist: "System configuration: secure configuration baseline"}
+  "1104": {nist: "SA-22, RA-5",    checklist: "Asset management: keep components up to date"}
+  "937": {nist: "RA-5, SA-22",     checklist: "Dependencies: remove components with known vulnerabilities"}
+  "1035": {nist: "RA-5, SA-22",    checklist: "Dependencies: remove components with known vulnerabilities"}
+  "476": {nist: "SI-11",           checklist: "Error handling: fail securely"}
+  "250": {nist: "AC-6",            checklist: "Least privilege: run with the lowest privilege possible"}
+  "732": {nist: "AC-3, AC-6",      checklist: "Access control: restrict file and resource permissions"}
+  "276": {nist: "AC-3, AC-6",      checklist: "Access control: secure default permissions"}

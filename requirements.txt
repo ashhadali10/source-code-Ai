@@ -1,0 +1,6 @@
+pyyaml>=6.0
+psutil>=5.9
+semgrep==1.183.0
+dnfile==0.18.0
+bandit==1.9.4
+gixy-ng==0.2.62

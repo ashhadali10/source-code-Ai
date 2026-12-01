@@ -31,15 +31,17 @@ rules:
       cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"
       owasp: "A03:2021 - Injection"
     pattern-sources:
-      - pattern: $REQ.getParameter(...)
-      - pattern: $REQ.getParameterValues(...)
-      - pattern: $REQ.getParameterMap()
-      - pattern: $REQ.getHeader(...)
-      - pattern: $REQ.getQueryString()
-      - pattern: $REQ.getPathInfo()
-      - pattern: $REQ.getCookies()
-      - pattern: $REQ.getReader()
-      - pattern: $REQ.getInputStream()
+      - pattern: (HttpServletRequest $REQ).getParameter(...)
+      - pattern: (HttpServletRequest $REQ).getParameterValues(...)
+      - pattern: (HttpServletRequest $REQ).getParameterMap()
+      - pattern: (HttpServletRequest $REQ).getHeader(...)
+      - pattern: (HttpServletRequest $REQ).getQueryString()
+      - pattern: (HttpServletRequest $REQ).getPathInfo()
+      - pattern: (HttpServletRequest $REQ).getCookies()
+      - pattern: (HttpServletRequest $REQ).getReader()
+      - pattern: (HttpServletRequest $REQ).getInputStream()
+      - pattern: (ServletRequest $REQ).getParameter(...)
+      - pattern: (ServletRequest $REQ).getParameterValues(...)
       - patterns:
           - pattern-either:
               - pattern-inside: |
@@ -96,11 +98,12 @@ rules:
     languages: [java]
     severity: WARNING
     message: >-
-      Missing PreparedStatement: the SQL string is built dynamically (concatenation, String.format
-      or plain Statement). Use a PreparedStatement with '?' placeholders and bind values with
-      setXxx(), or a parameterised JPA/Hibernate query (:name).
+      The SQL text is built from a variable in this code (concatenation / String.format / +=) and then executed.
+      Values should be bound with '?' (PreparedStatement) or :name (JPA / Spring), never joined into the query.
+      Not reported: constants, text from another class or method (not visible here), and fragments made only of
+      literals and CONSTANTS.
     metadata:
-      name: "SQL Injection (PreparedStatement Not Used)"
+      name: "SQL Injection (query built from a variable)"
       category: security
       language: java
       confidence: MEDIUM
@@ -108,43 +111,103 @@ rules:
       owasp: "A03:2021 - Injection"
     patterns:
       - pattern-either:
-          # java.sql.Statement executing anything that is not a constant string
+          # (1) the query text is built right at the call
           - patterns:
               - pattern-either:
                   - pattern: (Statement $S).$M($Q, ...)
                   - pattern: $C.createStatement(...).$M($Q, ...)
-              - metavariable-regex:
-                  metavariable: $M
-                  regex: ^(execute|executeQuery|executeUpdate|executeLargeUpdate|addBatch)$
-              - pattern-not: (Statement $S).$M("...", ...)
-              - pattern-not: $C.createStatement(...).$M("...", ...)
-          # Query text built by concatenation / formatting and handed to a query API
-          - patterns:
-              - pattern-either:
                   - pattern: $C.prepareStatement($Q, ...)
                   - pattern: $C.prepareCall($Q, ...)
                   - pattern: $EM.createNativeQuery($Q, ...)
                   - pattern: $EM.createQuery($Q, ...)
                   - pattern: $S.createSQLQuery($Q)
                   - pattern: $S.createNativeQuery($Q, ...)
-                  - pattern: $J.queryForObject($Q, ...)
-                  - pattern: $J.queryForList($Q, ...)
-                  - pattern: $J.queryForMap($Q, ...)
-                  - pattern: $J.batchUpdate($Q, ...)
                   - pattern: (JdbcTemplate $J).query($Q, ...)
                   - pattern: (JdbcTemplate $J).update($Q, ...)
                   - pattern: (JdbcTemplate $J).execute($Q, ...)
+                  - pattern: (JdbcTemplate $J).queryForObject($Q, ...)
+                  - pattern: (JdbcTemplate $J).queryForList($Q, ...)
                   - pattern: (NamedParameterJdbcTemplate $J).query($Q, ...)
                   - pattern: (NamedParameterJdbcTemplate $J).update($Q, ...)
               - metavariable-pattern:
                   metavariable: $Q
                   patterns:
                     - pattern-either:
-                        - pattern: $A + $B
-                        - pattern: String.format(...)
-                        - pattern: $A.formatted(...)
-                        - pattern: $A.concat(...)
-                    - pattern-not: '"..." + "..."'
+                        - pattern: $A + $X
+                        - pattern: String.format($F, ..., $X, ...)
+                        - pattern: $F.formatted(..., $X, ...)
+                        - pattern: $F.concat($X)
+                    - metavariable-regex:
+                        metavariable: $X
+                        regex: '^(?!["''`])(?![A-Z][A-Z0-9_]*$)(?!.*\.[A-Z][A-Z0-9_]*$)(?!(?i:.*(placeholder|questionmark|qmarks|inclause|marks)).*$)(?![0-9]+$).+$'
+                    # a number cannot carry SQL
+                    - pattern-not: $A + (int $X)
+                    - pattern-not: $A + (long $X)
+                    - pattern-not: $A + (short $X)
+                    - pattern-not: $A + (double $X)
+                    - pattern-not: $A + (float $X)
+                    - pattern-not: $A + (boolean $X)
+                    - pattern-not: $A + (Integer $X)
+                    - pattern-not: $A + (Long $X)
+                    - pattern-not: $A + (UUID $X)
+                    - pattern-not: $A + (BigDecimal $X)
+                    - pattern-not: String.format($F, ..., (int $X), ...)
+                    - pattern-not: String.format($F, ..., (long $X), ...)
+          # (2) the query is a local variable that THIS method builds from a variable, then executes
+          - patterns:
+              - pattern-either:
+                  - pattern: (Statement $S).$M($V, ...)
+                  - pattern: $C.createStatement(...).$M($V, ...)
+                  - pattern: $C.prepareStatement($V, ...)
+                  - pattern: $C.prepareCall($V, ...)
+                  - pattern: $EM.createNativeQuery($V, ...)
+                  - pattern: $EM.createQuery($V, ...)
+                  - pattern: $S.createSQLQuery($V)
+                  - pattern: $S.createNativeQuery($V, ...)
+                  - pattern: (JdbcTemplate $J).query($V, ...)
+                  - pattern: (JdbcTemplate $J).update($V, ...)
+                  - pattern: (JdbcTemplate $J).execute($V, ...)
+                  - pattern: (JdbcTemplate $J).queryForObject($V, ...)
+                  - pattern: (JdbcTemplate $J).queryForList($V, ...)
+                  - pattern: (NamedParameterJdbcTemplate $J).query($V, ...)
+                  - pattern: (NamedParameterJdbcTemplate $J).update($V, ...)
+              - pattern-either:
+                  - pattern-inside: |
+                      $T $V = $RHS;
+                      ...
+                  - pattern-inside: |
+                      $V += $RHS;
+                      ...
+                  - pattern-inside: |
+                      $V = $V + $RHS;
+                      ...
+              - metavariable-regex:
+                  metavariable: $V
+                  regex: ^[a-z_][A-Za-z0-9_]*$
+              - metavariable-pattern:
+                  metavariable: $RHS
+                  patterns:
+                    - pattern-either:
+                        - pattern: $A + $X
+                        - pattern: String.format($F, ..., $X, ...)
+                        - pattern: $F.formatted(..., $X, ...)
+                        - pattern: $F.concat($X)
+                    - metavariable-regex:
+                        metavariable: $X
+                        regex: '^(?!["''`])(?![A-Z][A-Z0-9_]*$)(?!.*\.[A-Z][A-Z0-9_]*$)(?!(?i:.*(placeholder|questionmark|qmarks|inclause|marks)).*$)(?![0-9]+$).+$'
+                    # a number cannot carry SQL
+                    - pattern-not: $A + (int $X)
+                    - pattern-not: $A + (long $X)
+                    - pattern-not: $A + (short $X)
+                    - pattern-not: $A + (double $X)
+                    - pattern-not: $A + (float $X)
+                    - pattern-not: $A + (boolean $X)
+                    - pattern-not: $A + (Integer $X)
+                    - pattern-not: $A + (Long $X)
+                    - pattern-not: $A + (UUID $X)
+                    - pattern-not: $A + (BigDecimal $X)
+                    - pattern-not: String.format($F, ..., (int $X), ...)
+                    - pattern-not: String.format($F, ..., (long $X), ...)
 
   - id: java-mybatis-dollar-placeholder-xml
     languages: [generic]
@@ -1344,3 +1407,25 @@ rules:
       - pattern: $A.anyRequest().permitAll()
       - pattern: $A.requestMatchers("/**").permitAll()
       - pattern: $A.antMatchers("/**").permitAll()
+
+  - id: java-plaintext-http-url
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      http:// (not https://) URL in Java code. If the application calls it, data and credentials
+      travel unencrypted - use https://.
+    patterns:
+      - pattern-regex: (?i)"http://[A-Za-z0-9\-._~%]+(:\d+)?[^"\s]*"
+      - pattern-not-regex: (?i)"http://(www\.)?([\w-]+\.)*(w3\.org|ibm\.com|eclipse\.org|omg\.org|xml\.org|apache\.org|xmlsoap\.org|sun\.com|jcp\.org|oracle\.com|microsoft\.com|purl\.org|oasis-open\.org|ws-i\.org|openapis\.org|json-schema\.org|springframework\.org|jboss\.org|example\.(com|org|net)|schemas\.\w+\.\w+)\b[^"]*"
+      - pattern-not-regex: (?i)"http://(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])\b[^"]*"
+      - pattern-not-regex: (?i)\b(namespace|xmlns|targetNamespace|schemaLocation)\s*=\s*"http://[^"]*"
+    paths:
+      include: ["*.java"]
+    metadata:
+      name: "Cleartext HTTP URL"
+      category: security
+      language: java
+      severity: MEDIUM
+      confidence: MEDIUM
+      cwe: "CWE-319: Cleartext Transmission of Sensitive Information"
+      owasp: "A02:2021 - Cryptographic Failures"

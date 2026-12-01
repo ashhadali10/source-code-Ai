@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE beans PUBLIC "-//SPRING//DTD BEAN//EN" "http://www.springframework.org/dtd/spring-beans.dtd">
+<beans xmlns="http://www.springframework.org/schema/beans"
+       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+       xsi:schemaLocation="http://www.springframework.org/schema/beans http://www.springframework.org/schema/beans/spring-beans.xsd">
+  <bean id="coreDataSource" class="org.apache.commons.dbcp2.BasicDataSource">
+    <property name="url" value="jdbc:db2://db.bank.local:50000/CORE"/>
+    <property name="password" value="XmlSecret9"/>
+    <property name="backupPassword" value="${backup.password}"/>
+  </bean>
+  <bean id="client"><property name="endpointUrl" value="http://legacy.bank.local/api"/></bean>
+</beans>

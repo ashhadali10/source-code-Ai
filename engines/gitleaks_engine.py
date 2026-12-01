@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict, List
 
-from utils import gitleaks_allow_paths, run_command, tool_installed
+from utils import gitleaks_allow_paths, read_json_report, run_command, tool_installed
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,7 @@ class GitleaksEngine:
     def __init__(self, target_dir: str):
         self.target_dir = str(target_dir)
         self.ok = False
+        self.error = ""                          # why the run failed (shown as the scanner status)
 
     def run(self) -> List[Dict]:
         if not tool_installed("gitleaks"):
@@ -50,22 +51,28 @@ class GitleaksEngine:
                  "--report-format", "json", "--report-path", str(report_file),
                  "--redact", "--no-banner", "--exit-code", "0", "--max-target-megabytes", "3"],
                 timeout=300, low_priority=True)
-            if res is None or res["returncode"] not in (0, 1):
-                logger.warning(f"Gitleaks failed: {(res or {}).get('stderr', 'timeout')[:300]}")
+            # --exit-code 0: leaks found still exit 0, so anything else is a real error
+            if res is None or res["returncode"] != 0:
+                self.error = ("did not finish within 300s" if res is None else
+                              ((res.get("stderr") or "").strip().splitlines() or [f"exit code {res['returncode']}"])[-1][:300])
+                logger.warning(f"Gitleaks failed: {self.error}")
                 return []
-            raw = []
-            if report_file.exists():
-                try:
-                    raw = json.loads(report_file.read_text(encoding="utf-8") or "[]") or []
-                except Exception as e:
-                    logger.error(f"Gitleaks parse error: {e}")
+            raw: list = []
+            if report_file.is_file() and report_file.stat().st_size > 0:
+                data, perr = read_json_report(report_file)
+                if data is None:
+                    self.error = f"invalid JSON report ({perr})"
+                    logger.error(f"Gitleaks: {self.error}")
                     return []
+                raw = data if isinstance(data, list) else []
             self.ok = True
 
         findings: List[Dict] = []
         seen = set()
         for leak in raw:
-            file_abs = Path(leak.get("File", ""))
+            if not isinstance(leak, dict) or not leak.get("File"):
+                continue
+            file_abs = Path(str(leak.get("File", "")))
             if not file_abs.is_absolute():
                 file_abs = target / file_abs
             try:

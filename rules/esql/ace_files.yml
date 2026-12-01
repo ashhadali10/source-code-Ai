@@ -1,0 +1,217 @@
+# IBM ACE message flows / policies (.msgflow .subflow .cmf .policyxml), config files (.properties .yml .yaml
+# .xml .wsdl), SQL scripts (.sql) and text files (.txt).
+# These are XML / key=value / free text, so the rules are regex rules (languages: [generic]).
+rules:
+  # ── plain http:// (all ACE files, ESQL and text) ───────────────────────────────────────────
+  - id: ace-plaintext-http-endpoint
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      A message flow node / policy calls an http:// URL - the message and any credentials travel
+      unencrypted. Use https:// with an SSL policy (keystore / truststore).
+    pattern-regex: (?i)\b(URLSpecifier|webServiceURL|\w*url\w*|\w*endpoint\w*|\w*address)\s*(=\s*"|>)\s*http://[^"<\s]+
+    paths:
+      include: ["*.msgflow", "*.subflow", "*.cmf", "*.policyxml"]
+    metadata:
+      severity: HIGH
+      language: ace
+      confidence: HIGH
+      cwe: "CWE-319: Cleartext Transmission of Sensitive Information"
+      owasp: "A02:2021 - Cryptographic Failures"
+
+  - id: plaintext-http-url
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      http:// (not https://) URL. If this is a real endpoint, data sent to it is unencrypted;
+      switch to https://.
+    patterns:
+      - pattern-regex: (?i)\bhttp://[A-Za-z0-9\-._~%]+(:\d+)?[^\s"'<>]*
+      # well-known namespace / schema / documentation hosts and local addresses
+      - pattern-not-regex: (?i)\bhttp://(www\.)?([\w-]+\.)*(w3\.org|ibm\.com|eclipse\.org|omg\.org|xml\.org|apache\.org|xmlsoap\.org|sun\.com|jcp\.org|oracle\.com|microsoft\.com|purl\.org|oasis-open\.org|ws-i\.org|openapis\.org|json-schema\.org|springframework\.org|example\.(com|org|net)|schemas\.\w+\.\w+)\b[^\s"'<>]*
+      - pattern-not-regex: (?i)\bhttp://(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])\b[^\s"'<>]*
+      # XML namespace declarations and links are identifiers, not network calls
+      - pattern-not-regex: (?i)\b(xmlns(:[\w.\-]+)?|targetNamespace|namespace|nsURI|href|schemaLocation)\s*=\s*["']http://[^"']*
+      - pattern-not-regex: (?i)\bNAMESPACE\s+'http://[^']*'
+      # DTD / XSD references and other XML vocabularies
+      - pattern-not-regex: (?i)\bhttp://[^\s"'<>]+\.(dtd|xsd|ent)\b
+      - pattern-not-regex: (?i)\bhttp://(www\.)?([\w-]+\.)*(mybatis\.org|hibernate\.org|jboss\.org|jcp\.org|java\.com|xmlsoap\.org|wsdl\.org|opengis\.net|maven\.org)\b[^\s"'<>]*
+    paths:
+      include: ["*.esql", "*.msgflow", "*.subflow", "*.cmf", "*.policyxml", "*.txt", "*.sql", "*.properties", "*.yml", "*.yaml", "*.xml", "*.wsdl"]
+    metadata:
+      severity: MEDIUM
+      language: ace
+      confidence: MEDIUM
+      cwe: "CWE-319: Cleartext Transmission of Sensitive Information"
+      owasp: "A02:2021 - Cryptographic Failures"
+
+  # ── hardcoded credentials ──────────────────────────────────────────────────────────────────
+  - id: ace-hardcoded-credentials
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Hardcoded password / secret in a message flow or policy. Use a securityIdentity
+      (mqsisetdbparms / mqsicredentials) or a vault instead, and rotate the exposed value.
+    pattern-either:
+      # <password>value</password>, <keystorePassword>value</keystorePassword>
+      - pattern-regex: (?i)<([\w:.\-]*(password|passwd|pwd|passphrase|secret)[\w.\-]*)>\s*(?!\$\{|\{|\[|%|\*+\s*<|true\s*<|false\s*<)[^<\s][^<]{2,}</\1>
+      # password="value" (attribute)
+      - pattern-regex: (?i)\b[\w:.\-]*(password|passwd|pwd|passphrase|secret)[\w.\-]*\s*=\s*"(?!\$\{|\{|\[|%|\*+"|true"|false"|yes"|no"|none"|null"|\d{1,3}")[^"\s]{3,}"
+      # user-defined property with a default value: name="dbPassword" ... defaultValueLiteral="value"
+      - pattern-regex: (?i)\bname="[\w.\-]*(password|passwd|pwd|passphrase|secret|token|apikey)[\w.\-]*"[^>]*\bdefaultValueLiteral="(?!\$\{|\{|true"|false"|")[^"]{3,}"
+      # ...;password=value; inside a parameter string
+      - pattern-regex: (?i)[;>\s"?&](password|passwd|pwd)=(?!\[|\$\{|\{|%)[^;<"\s\]&]{3,}
+      # Spring / Tomcat style: <property name="password" value="value"/>
+      - pattern-regex: (?i)\bname="[\w.\-]*(password|passwd|pwd|passphrase|secret)[\w.\-]*"\s+value="(?!\$\{|\{|#\{|%|")[^"]{3,}"
+    paths:
+      include: ["*.msgflow", "*.subflow", "*.cmf", "*.policyxml", "*.xml", "*.wsdl"]
+    metadata:
+      severity: CRITICAL
+      language: ace
+      confidence: HIGH
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+
+  - id: credentials-in-connection-url
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      User name and password are written inside a connection URL. Move them to a credential
+      store / policy securityIdentity and rotate the password.
+    pattern-either:
+      - pattern-regex: (?i)\b[a-z][a-z0-9+.\-]*://[^/\s:@"'<>]+:(?!\$\{|\{|\[|%)[^/\s:@"'<>]{3,}@[^/\s"'<>]+
+      - pattern-regex: (?i)\bjdbc:oracle:thin:[^/\s:@"'<>]+/(?!\$\{|\{|\[)[^@\s"'<>]{3,}@
+    paths:
+      include: ["*.esql", "*.msgflow", "*.subflow", "*.cmf", "*.policyxml", "*.txt", "*.sql", "*.properties", "*.yml", "*.yaml", "*.xml", "*.wsdl"]
+    metadata:
+      severity: CRITICAL
+      language: ace
+      confidence: HIGH
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+
+  - id: text-hardcoded-password
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      A password / secret is written in a text or configuration file. Read it from an environment
+      variable / vault (e.g. password=${DB_PASSWORD}), and rotate the exposed value.
+    pattern-regex: (?i)\b[\w.\-]*(password|passwd|pwd|passphrase|secret)[\w.\-]*[ \t]*[:=][ \t]*["']?(?!\$\{|\{|<|%|\[|:|\?|!|@|ENC\(|\*+\s*$|(true|false|null|none|required|optional|yes|no)\b)[^\s"',;<]{4,}
+    paths:
+      include: ["*.txt", "*.properties", "*.yml", "*.yaml"]
+    metadata:
+      severity: HIGH
+      language: text
+      confidence: MEDIUM
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+
+  # ── SQL in text files ──────────────────────────────────────────────────────────────────────
+  - id: sql-user-created-with-literal-password
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      SQL creates / changes a database user with the password written in clear text. Anyone who
+      can read this file knows the password - rotate it and keep the script without the secret.
+    pattern-regex: (?i)\b(CREATE|ALTER)\s+(USER|LOGIN|ROLE)\s+["\w.\-]+\s+(IDENTIFIED\s+BY|WITH\s+PASSWORD|PASSWORD)\s*=?\s*["']?(?!\$|:|\?|\{|<)[^\s"';]{3,}
+    paths:
+      include: ["*.txt", "*.esql", "*.sql"]
+    metadata:
+      severity: HIGH
+      language: sql
+      confidence: HIGH
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+
+  - id: sql-excessive-grant
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      GRANT ALL / GRANT ... TO PUBLIC gives more database rights than needed. Grant only the
+      required privileges to a specific role.
+    pattern-either:
+      - pattern-regex: (?i)\bGRANT\s+ALL(\s+PRIVILEGES)?\s+ON\b[^;\n]*\bTO\b[^;\n]*
+      - pattern-regex: (?i)\bGRANT\b[^;\n]*\bTO\s+PUBLIC\b
+      - pattern-regex: (?i)\bGRANT\s+(DBA|SYSDBA|DBADM|SYSADM)\b[^;\n]*\bTO\b
+    paths:
+      include: ["*.txt", "*.esql", "*.sql"]
+    metadata:
+      severity: MEDIUM
+      language: sql
+      confidence: MEDIUM
+      cwe: "CWE-269: Improper Privilege Management"
+      owasp: "A01:2021 - Broken Access Control"
+
+  # ── TLS / transport settings in flows and policies ─────────────────────────────────────────
+  - id: ace-weak-tls-protocol
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      SSL/TLS protocol older than TLS 1.2 is configured (SSLv3 / TLSv1 / TLSv1.1 are broken).
+      Set the protocol to TLSv1.2 or TLSv1.3.
+    pattern-regex: (?i)\b(sslProtocol|protocol|sslVersion|tlsVersion|secureProtocol|ssl[-_.]protocol|tls[-_.]version)\w*\s*(=\s*["']?|:\s*["']?|>)\s*(SSLv2|SSLv3|SSL|TLSv1|TLSv1\.0|TLSv1\.1)(?![.\d\w])
+    paths:
+      include: ["*.msgflow", "*.subflow", "*.cmf", "*.policyxml", "*.properties", "*.yml", "*.yaml", "*.xml", "*.wsdl"]
+    metadata:
+      severity: MEDIUM
+      language: ace
+      confidence: HIGH
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+      owasp: "A02:2021 - Cryptographic Failures"
+
+  - id: ace-ssl-disabled
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      SSL is switched off for this connection (database, MQ, HTTP or FTP) - data and passwords
+      travel in clear text. Enable SSL/TLS.
+    pattern-either:
+      - pattern-regex: (?i)\b(use[-_.]?ssl|use[-_.]?https|ssl[-_.]?enabled|enable[-_.]?ssl|ssl[-_.]?connection|use[-_.]?tls|tls[-_.]?enabled|ssl)\s*(=\s*["']?|:\s*["']?|>)\s*(false\b|\$\{[^}:]+:false\})
+      - pattern-regex: (?i)\bssl[-_.]?mode\s*(=\s*["']?|:\s*["']?|>)\s*disable
+      - pattern-regex: (?i)<transferProtocol>\s*FTP\s*</transferProtocol>
+      # YAML:  ssl:\n    enabled: false
+      - pattern-regex: (?i)\b(ssl|tls):[ \t]*\n[ \t]+enabled:[ \t]*["']?false\b
+    paths:
+      include: ["*.msgflow", "*.subflow", "*.cmf", "*.policyxml", "*.properties", "*.yml", "*.yaml", "*.xml", "*.wsdl"]
+    metadata:
+      severity: MEDIUM
+      language: ace
+      confidence: HIGH
+      cwe: "CWE-319: Cleartext Transmission of Sensitive Information"
+      owasp: "A02:2021 - Cryptographic Failures"
+
+  - id: ace-certificate-validation-disabled
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Server certificate / host name checking is switched off - anyone in the network path can
+      impersonate the server (man-in-the-middle). Turn the check on and trust the right CA.
+    pattern-either:
+      # value false, or a ${VAR:false} default (Quarkus / Spring placeholders)
+      - pattern-regex: (?i)\b(hostname[-_.]?check\w*|hostname[-_.]?verif\w*|verify[-_.]?hostname\w*|verify[-_.]?host\b|ssl[-_.]?verify\w*|verify[-_.]?cert\w*)\s*(=\s*["']?|:\s*["']?|>)\s*(false\b|\$\{[^}:]+:false\})
+      - pattern-regex: (?i)\b(trust[-_.]?all\w*|allow[-_.]?self[-_.]?signed\w*|accept[-_.]?all[-_.]?cert\w*|allow[-_.]?all[-_.]?cert\w*|insecure\w*)\s*(=\s*["']?|:\s*["']?|>)\s*(true\b|\$\{[^}:]+:true\})
+    paths:
+      include: ["*.msgflow", "*.subflow", "*.cmf", "*.policyxml", "*.properties", "*.yml", "*.yaml", "*.xml", "*.wsdl"]
+    metadata:
+      severity: HIGH
+      language: ace
+      confidence: HIGH
+      cwe: "CWE-295: Improper Certificate Validation"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+
+  - id: ace-trace-node-logs-full-message
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      A Trace node writes the whole message tree (${Root} / ${InputRoot} / ${Environment}) to a
+      file or the log - card numbers, CNICs, passwords and tokens end up in plain text. Trace only
+      the fields you need, and disable Trace nodes in production.
+    pattern-regex: (?i)\bpattern="[^"]*\$\{\s*(Root|InputRoot|LocalEnvironment|InputLocalEnvironment|Environment|ExceptionList)\s*\}
+    paths:
+      include: ["*.msgflow", "*.subflow", "*.cmf"]
+    metadata:
+      severity: MEDIUM
+      language: ace
+      confidence: MEDIUM
+      cwe: "CWE-532: Insertion of Sensitive Information into Log File"
+      owasp: "A09:2021 - Security Logging and Monitoring Failures"

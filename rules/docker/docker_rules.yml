@@ -1,0 +1,313 @@
+# Dockerfile / docker-compose security rules for engines/docker_review.py
+#
+# The checks themselves are code (they understand multi-stage builds, line continuations, heredocs,
+# .dockerignore files and compose YAML). Here you can change, per rule:
+#   severity  CRITICAL | HIGH | MEDIUM | LOW | INFO
+#   enabled   false = never report this rule
+# and read what each rule means. Trivy (DS-xxx) and Hadolint (DLxxxx) still run as well; these rules cover
+# what they do not.
+
+rules:
+  # ── secrets ───────────────────────────────────────────────────────────────────────────
+  secret-in-env:
+    severity: HIGH
+    cwe: "CWE-798: Use of Hard-coded Credentials"
+    title: "Secret written into the image (ENV)"
+    fix: >-
+      Never put passwords, tokens or keys in ENV: every layer and `docker inspect` shows them. Pass them at run
+      time (docker run -e / orchestrator secrets) or mount them with `RUN --mount=type=secret`.
+  secret-in-arg-default:
+    severity: HIGH
+    cwe: "CWE-798: Use of Hard-coded Credentials"
+    title: "Secret as a build-arg default (ARG)"
+    fix: >-
+      Remove the default value and use `RUN --mount=type=secret,id=...` (BuildKit). Build args are stored in the
+      image history (`docker history`).
+  secret-build-arg:
+    severity: MEDIUM
+    cwe: "CWE-538: Insertion of Sensitive Information into Externally-Accessible File or Directory"
+    title: "Secret passed as a build-arg"
+    fix: >-
+      Values of ARG end up in the image history (`docker history --no-trunc`). Use `RUN --mount=type=secret`
+      for secrets instead of build args.
+  credentials-in-url:
+    severity: HIGH
+    cwe: "CWE-798: Use of Hard-coded Credentials"
+    title: "User name and password inside a URL"
+    fix: >-
+      A URL like scheme://user:password@host keeps the password in the image or the compose file. Use a secret
+      store / environment injected at run time.
+  credential-in-run:
+    severity: HIGH
+    cwe: "CWE-798: Use of Hard-coded Credentials"
+    title: "Password or token written in a RUN command"
+    fix: >-
+      The command line (and the password in it) is stored in the image layer. Use `RUN --mount=type=secret`
+      and read the value from /run/secrets/<id>.
+  sensitive-file-copied:
+    severity: HIGH
+    cwe: "CWE-538: Insertion of Sensitive Information into Externally-Accessible File or Directory"
+    title: "Secret file copied into the image"
+    fix: >-
+      Keys, .env files and credential files copied into an image can be extracted by anyone who can pull it.
+      Mount them at run time, or use `RUN --mount=type=secret` during the build.
+  context-secrets-not-ignored:
+    severity: HIGH
+    cwe: "CWE-538: Insertion of Sensitive Information into Externally-Accessible File or Directory"
+    title: "COPY . copies secret files into the image"
+    fix: >-
+      Add these paths to .dockerignore (e.g. .git, .env*, *.pem, *.key, **/id_rsa*) or copy only the folders the
+      application needs (COPY src/ ./src/).
+  no-dockerignore:
+    severity: LOW
+    cwe: "CWE-538: Insertion of Sensitive Information into Externally-Accessible File or Directory"
+    title: "Whole folder copied, but there is no .dockerignore"
+    fix: >-
+      Add a .dockerignore next to the Dockerfile with at least: .git, .env*, *.pem, *.key, *.p12, **/id_rsa*,
+      node_modules, logs. Otherwise any secret that lands in the folder later goes into the image.
+
+  # ── supply chain / integrity ───────────────────────────────────────────────────────────
+  curl-pipe-shell:
+    severity: HIGH
+    cwe: "CWE-494: Download of Code Without Integrity Check"
+    title: "Remote script piped into a shell"
+    fix: >-
+      `curl ... | sh` runs whatever the server returns at build time. Download the file, check its SHA-256
+      (sha256sum -c) and only then run it, or install from the distribution's signed packages.
+  add-remote-url:
+    severity: MEDIUM
+    cwe: "CWE-494: Download of Code Without Integrity Check"
+    title: "ADD downloads from a URL without a checksum"
+    fix: >-
+      Use `ADD --checksum=sha256:<hash> <url> <dest>` (BuildKit) or `RUN curl -fsSLO <url> && echo "<hash>  file"
+      | sha256sum -c`.
+  cleartext-download:
+    severity: HIGH
+    cwe: "CWE-319: Cleartext Transmission of Sensitive Information"
+    title: "Build downloads over plain http://"
+    fix: >-
+      Anyone on the network path can replace what is downloaded. Use https:// and verify a checksum.
+  tls-verification-disabled:
+    severity: HIGH
+    cwe: "CWE-295: Improper Certificate Validation"
+    title: "TLS certificate checking switched off"
+    fix: >-
+      Remove the option (curl -k / --insecure, wget --no-check-certificate, strict-ssl false, sslVerify false,
+      NODE_TLS_REJECT_UNAUTHORIZED=0 ...). Add the company CA to the image instead
+      (COPY ca.crt /usr/local/share/ca-certificates/ && update-ca-certificates).
+  package-signature-disabled:
+    severity: HIGH
+    cwe: "CWE-347: Improper Verification of Cryptographic Signature"
+    title: "Package signature check switched off"
+    fix: >-
+      Remove --allow-unauthenticated / --allow-untrusted / --nogpgcheck / --nosignature. Import the
+      repository key instead.
+  pip-extra-index-url:
+    severity: MEDIUM
+    cwe: "CWE-427: Uncontrolled Search Path Element"
+    title: "pip --extra-index-url (dependency confusion)"
+    fix: >-
+      With --extra-index-url pip takes the highest version from ANY index, so a public package with the same
+      name as an internal one wins. Use a single --index-url that proxies PyPI, or pin hashes (--require-hashes).
+
+  # ── runtime hardening ──────────────────────────────────────────────────────────────────
+  world-writable-permissions:
+    severity: MEDIUM
+    cwe: "CWE-732: Incorrect Permission Assignment for Critical Resource"
+    title: "chmod 777 / world-writable files"
+    fix: "Give the application user only what it needs (chown appuser + chmod 750/640)."
+  setuid-bit:
+    severity: MEDIUM
+    cwe: "CWE-250: Execution with Unnecessary Privileges"
+    title: "setuid / setgid bit set"
+    fix: "setuid binaries let any process in the container become their owner (often root). Remove u+s / 4xxx."
+  ssh-server-in-image:
+    severity: MEDIUM
+    cwe: "CWE-284: Improper Access Control"
+    title: "SSH server installed in the image"
+    fix: "Use `docker exec` / `kubectl exec` for access. An SSH daemon adds a login surface and key management."
+  docker-socket-mounted:
+    severity: CRITICAL
+    cwe: "CWE-250: Execution with Unnecessary Privileges"
+    title: "Docker socket mounted into the container"
+    fix: >-
+      /var/run/docker.sock gives full control of the host (start privileged containers, read every volume).
+      Remove the mount; use a restricted API proxy if the app really needs Docker.
+  remote-debug-enabled:
+    severity: HIGH
+    cwe: "CWE-489: Active Debug Code"
+    title: "Remote debugger enabled"
+    fix: >-
+      JDWP (-agentlib:jdwp, -Xdebug) and `node --inspect=0.0.0.0` let anyone who reaches the port run code in the
+      process. Only enable them in local development images.
+  debug-mode-enabled:
+    severity: LOW
+    cwe: "CWE-489: Active Debug Code"
+    title: "Application debug / development mode"
+    fix: "Production images should not set DEBUG=true, FLASK_DEBUG=1, NODE_ENV=development, ASPNETCORE_ENVIRONMENT=Development."
+  risky-port-exposed:
+    severity: MEDIUM
+    cwe: "CWE-668: Exposure of Resource to Wrong Sphere"
+    title: "Remote-admin or unencrypted service port exposed"
+    fix: "Do not expose SSH (22), Telnet (23), RDP (3389), VNC (5900), the Docker API (2375) or debug ports (5005)."
+
+  # ── docker-compose ─────────────────────────────────────────────────────────────────────
+  compose-privileged:
+    severity: CRITICAL
+    cwe: "CWE-250: Execution with Unnecessary Privileges"
+    title: "Container runs privileged"
+    fix: "privileged: true disables almost all isolation (host devices, kernel). Grant only the cap_add needed."
+  compose-dangerous-capability:
+    severity: HIGH
+    cwe: "CWE-250: Execution with Unnecessary Privileges"
+    title: "Dangerous Linux capability added"
+    fix: "SYS_ADMIN / ALL / SYS_PTRACE / NET_ADMIN allow container escapes or host tampering. Remove or narrow them."
+  compose-host-namespace:
+    severity: MEDIUM
+    cwe: "CWE-653: Improper Isolation or Compartmentalization"
+    title: "Host network / PID / IPC namespace shared"
+    fix: "network_mode: host, pid: host and ipc: host remove isolation from the host. Use the default bridge network."
+  compose-security-profile-disabled:
+    severity: MEDIUM
+    cwe: "CWE-693: Protection Mechanism Failure"
+    title: "seccomp / AppArmor protection switched off"
+    fix: "Remove seccomp:unconfined / apparmor:unconfined; keep the default profiles."
+  compose-secret-in-environment:
+    severity: HIGH
+    cwe: "CWE-798: Use of Hard-coded Credentials"
+    title: "Secret written in the compose file"
+    fix: "Use `${VARIABLE}` from a protected .env file that is not committed, or compose `secrets:`."
+  compose-database-port-public:
+    severity: MEDIUM
+    cwe: "CWE-668: Exposure of Resource to Wrong Sphere"
+    title: "Database / admin port published on all interfaces"
+    fix: "Publish it only on 127.0.0.1 (\"127.0.0.1:5432:5432\") or not at all; other containers reach it on the network."
+  compose-runs-as-root:
+    severity: LOW
+    cwe: "CWE-250: Execution with Unnecessary Privileges"
+    title: "Service explicitly runs as root"
+    fix: "Set user: to a non-root UID (e.g. \"1000:1000\")."
+
+  # ── base images (advanced) ─────────────────────────────────────────────────────────────
+  eol-base-image:
+    severity: HIGH
+    cwe: "CWE-1104: Use of Unmaintained Third Party Components"
+    title: "End-of-life base image (no security updates)"
+    fix: >-
+      Move to a supported version of the base image (see rules/docker/eol_images.yml). Unpatched OS packages and
+      runtimes are the most common source of container CVEs.
+  deprecated-base-image:
+    severity: MEDIUM
+    cwe: "CWE-1104: Use of Unmaintained Third Party Components"
+    title: "Deprecated base image"
+    fix: "Switch to the maintained replacement named in the message."
+  base-image-typosquat:
+    severity: MEDIUM
+    cwe: "CWE-1357: Reliance on Insufficiently Trustworthy Component"
+    title: "Base image name looks like a typo of an official image"
+    fix: >-
+      Images with names one letter away from official ones (ubunto, pyhton, alpinee) are a known way to ship
+      malware. Check the name; use the official image or your own registry.
+  build-tools-in-final-image:
+    severity: LOW
+    cwe: "CWE-693: Protection Mechanism Failure"
+    title: "Compiler / SDK image used for the running container"
+    fix: >-
+      Build in one stage (FROM maven / gradle / golang / dotnet/sdk AS build) and copy only the result into a
+      small runtime image (jre, aspnet, distroless, alpine). Fewer packages = fewer CVEs and tools for an attacker.
+  docker-in-docker-image:
+    severity: MEDIUM
+    cwe: "CWE-250: Execution with Unnecessary Privileges"
+    title: "Docker-in-Docker image"
+    fix: "dind needs --privileged to run. Use rootless builders (BuildKit rootless, Kaniko, Buildah) instead."
+  base-image-not-pinned:
+    enabled: false                    # switch on to require FROM image@sha256:... in the final stage
+    severity: LOW
+    cwe: "CWE-1357: Reliance on Insufficiently Trustworthy Component"
+    title: "Final base image not pinned by digest"
+    fix: "Use FROM image:tag@sha256:<digest> so a re-tagged or compromised upstream image is not pulled silently."
+
+  # ── layers and build (advanced) ────────────────────────────────────────────────────────
+  secret-removed-in-later-layer:
+    severity: HIGH
+    cwe: "CWE-538: Insertion of Sensitive Information into Externally-Accessible File or Directory"
+    title: "Secret deleted in a later layer (still in the image)"
+    fix: >-
+      A file added in one layer and deleted in a later RUN stays in the earlier layer: `docker save` + tar shows
+      it. Use `RUN --mount=type=secret` (or create, use and delete the file in the SAME RUN).
+  download-run-without-verification:
+    severity: MEDIUM
+    cwe: "CWE-494: Download of Code Without Integrity Check"
+    title: "Downloaded program run or installed without a checksum"
+    fix: >-
+      After `curl -o file`, check it before running it: `echo "<sha256>  file" | sha256sum -c -` (or gpg --verify /
+      cosign verify).
+  weak-checksum:
+    severity: MEDIUM
+    cwe: "CWE-328: Use of Weak Hash"
+    title: "Download checked with MD5 / SHA-1"
+    fix: "MD5 and SHA-1 collisions can be forged. Use sha256sum / sha512sum."
+  passwordless-sudo:
+    severity: HIGH
+    cwe: "CWE-250: Execution with Unnecessary Privileges"
+    title: "Passwordless sudo for a user"
+    fix: "NOPASSWD sudo makes the non-root user root. Do the root work at build time and drop sudo from the image."
+  weak-crypto-config:
+    severity: HIGH
+    cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+    title: "System crypto weakened (old TLS / low security level)"
+    fix: "Keep the defaults (TLS 1.2+, SECLEVEL 2, DEFAULT crypto policy). Fix the client instead of weakening the OS."
+  security-feature-disabled:
+    severity: MEDIUM
+    cwe: "CWE-693: Protection Mechanism Failure"
+    title: "Security feature switched off"
+    fix: "Do not disable SELinux / AppArmor / the firewall in the image."
+  npm-unsafe-perm:
+    severity: MEDIUM
+    cwe: "CWE-250: Execution with Unnecessary Privileges"
+    title: "npm install scripts run as root (--unsafe-perm)"
+    fix: "Install dependencies as a non-root user, and prefer `npm ci --ignore-scripts` where possible."
+  ssh-host-key-check-disabled:
+    severity: MEDIUM
+    cwe: "CWE-295: Improper Certificate Validation"
+    title: "SSH host key checking switched off"
+    fix: "Add the server key to known_hosts (ssh-keyscan + verify the fingerprint) instead of StrictHostKeyChecking=no."
+  permissive-umask:
+    severity: MEDIUM
+    cwe: "CWE-732: Incorrect Permission Assignment for Critical Resource"
+    title: "umask 000 (every new file world-writable)"
+    fix: "Use umask 022 or 027."
+  buildkit-insecure:
+    severity: HIGH
+    cwe: "CWE-250: Execution with Unnecessary Privileges"
+    title: "RUN --security=insecure / --network=host"
+    fix: "These BuildKit options give the build step host-level privileges or the host network. Remove them."
+  jmx-unauthenticated:
+    severity: HIGH
+    cwe: "CWE-306: Missing Authentication for Critical Function"
+    title: "JMX remote access without authentication / TLS"
+    fix: >-
+      Unauthenticated JMX lets anyone who reaches the port run code (MLet). Enable
+      com.sun.management.jmxremote.authenticate=true and .ssl=true, or do not open JMX remotely.
+
+  # ── docker-compose (advanced) ──────────────────────────────────────────────────────────
+  compose-host-path-mount:
+    severity: HIGH
+    cwe: "CWE-250: Execution with Unnecessary Privileges"
+    title: "Sensitive host folder mounted into the container"
+    fix: "Mounting /, /etc, /root, /proc, /sys, /var/lib/docker or ~/.ssh lets the container read or change the host."
+  compose-device-mapped:
+    severity: MEDIUM
+    cwe: "CWE-250: Execution with Unnecessary Privileges"
+    title: "Host device mapped into the container"
+    fix: "Map only the specific device the service needs, never /dev/mem, /dev/kmsg or disks."
+  compose-image-unpinned:
+    severity: LOW
+    cwe: "CWE-1357: Reliance on Insufficiently Trustworthy Component"
+    title: "Image without a version tag (or :latest)"
+    fix: "Use an exact tag (and ideally @sha256 digest) so deployments are repeatable and reviewed."
+  compose-secret-in-build-args:
+    severity: HIGH
+    cwe: "CWE-798: Use of Hard-coded Credentials"
+    title: "Secret passed as a literal build arg"
+    fix: "Build args are kept in the image history. Use compose build secrets (build: secrets:) instead."

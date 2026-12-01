@@ -5,33 +5,89 @@ rules:
   - id: csharp-sql-injection-concatenation
     languages: [csharp]
     severity: ERROR
-    message: "Possible SQL injection: SQL query uses string concatenation. Use parameterized queries."
+    message: >-
+      Possible SQL injection: the SQL text is built from a variable (concatenation / interpolation) and executed.
+      Use parameters (SqlParameter, @name) or FromSqlInterpolated / ExecuteSqlInterpolated. Not reported: constants,
+      numbers, and query text that comes from another class or method (not visible here).
     metadata:
       category: security
-      cwe: "CWE-89"
+      cwe: "CWE-89: SQL Injection"
+      confidence: MEDIUM
     patterns:
       - pattern-either:
-          - pattern: new SqlCommand($QUERY + $INPUT, ...)
-          - pattern: new SqlCommand($"...{$INPUT}...", ...)
-          - pattern: $CMD.CommandText = $QUERY + $INPUT
-          - pattern: $CMD.CommandText = $"=~/$INPUT/"
-          - pattern: $CMD.CommandText += $INPUT
-          - pattern: $DB.Database.ExecuteSqlRaw("..." + $INPUT + "...")
-          - pattern: $DB.Database.ExecuteSqlRaw($"...{$INPUT}...")
-          - pattern: $DB.ExecuteSqlRaw("..." + $INPUT + "...")
+          - pattern: new SqlCommand($Q, ...)
+          - pattern: $CMD.CommandText = $Q
+          - pattern: $CMD.CommandText += $Q
+          - pattern: $DB.Database.ExecuteSqlRaw($Q, ...)
+          - pattern: $DB.ExecuteSqlRaw($Q, ...)
+          - pattern: $DB.Set<$T>().FromSqlRaw($Q, ...)
+          - pattern: $DB.$T.FromSqlRaw($Q, ...)
+      - metavariable-pattern:
+          metavariable: $Q
+          patterns:
+            - pattern-either:
+                - pattern: $A + $INPUT
+                - pattern: $"...{$INPUT}..."
+                - pattern: String.Format($F, ..., $INPUT, ...)
+                - pattern: string.Format($F, ..., $INPUT, ...)
+            - metavariable-regex:
+                metavariable: $INPUT
+                regex: '^(?!["''`])(?![A-Z][A-Z0-9_]*$)(?!.*\.[A-Z][A-Z0-9_]*$)(?!(?i:.*(placeholder|questionmark|marks)).*$)(?![0-9]+$).+$'
+            - pattern-not: $A + (int $INPUT)
+            - pattern-not: $A + (long $INPUT)
+            - pattern-not: $A + (Guid $INPUT)
+            - pattern-not: $A + (bool $INPUT)
+            - pattern-not: $A + (decimal $INPUT)
+            - pattern-not: $A + (double $INPUT)
+            - pattern-not: $"...{(int $INPUT)}..."
+            - pattern-not: $"...{(long $INPUT)}..."
 
-  - id: csharp-sql-execute-raw
+  - id: csharp-sql-built-in-variable
     languages: [csharp]
     severity: WARNING
-    message: "Raw SQL execution detected. Verify that user-controlled values are parameterized."
+    message: >-
+      The SQL text is a local variable that this method builds from another variable and then executes. Bind the
+      values as parameters instead. Not reported: constants and query text from another class or method.
     metadata:
       category: security
-      cwe: "CWE-89"
-    pattern-either:
-      - pattern: $DB.Database.ExecuteSqlRaw($QUERY, ...)
-      - pattern: $DB.Database.ExecuteSqlCommand($QUERY, ...)
-      - pattern: $DB.ExecuteSqlRaw($QUERY, ...)
-      - pattern: $DB.ExecuteSqlCommand($QUERY, ...)
+      cwe: "CWE-89: SQL Injection"
+      confidence: MEDIUM
+    patterns:
+      - pattern-either:
+          - pattern: new SqlCommand($V, ...)
+          - pattern: $CMD.CommandText = $V
+          - pattern: $DB.Database.ExecuteSqlRaw($V, ...)
+          - pattern: $DB.ExecuteSqlRaw($V, ...)
+      - pattern-either:
+          - pattern-inside: |
+              $T $V = $RHS;
+              ...
+          - pattern-inside: |
+              var $V = $RHS;
+              ...
+          - pattern-inside: |
+              $V += $RHS;
+              ...
+          - pattern-inside: |
+              $V = $V + $RHS;
+              ...
+      - metavariable-regex:
+          metavariable: $V
+          regex: ^[a-z_][A-Za-z0-9_]*$
+      - metavariable-pattern:
+          metavariable: $RHS
+          patterns:
+            - pattern-either:
+                - pattern: $A + $INPUT
+                - pattern: $"...{$INPUT}..."
+                - pattern: String.Format($F, ..., $INPUT, ...)
+                - pattern: string.Format($F, ..., $INPUT, ...)
+            - metavariable-regex:
+                metavariable: $INPUT
+                regex: '^(?!["''`])(?![A-Z][A-Z0-9_]*$)(?!.*\.[A-Z][A-Z0-9_]*$)(?!(?i:.*(placeholder|questionmark|marks)).*$)(?![0-9]+$).+$'
+            - pattern-not: $A + (int $INPUT)
+            - pattern-not: $A + (long $INPUT)
+            - pattern-not: $A + (Guid $INPUT)
 
   # ============================================================
   # OS COMMAND INJECTION
@@ -512,3 +568,45 @@ rules:
       cwe: "CWE-306"
     pattern-regex: |
       (?s)public\s+override\s+bool\s+ValidationTokenRequired\s*\{[^}]*?get\s*\{[^}]*?return\s+false\s*;[^}]*?\}
+
+  - id: csharp-connection-string-password
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Password inside a connection string literal. Keep credentials out of the code: use
+      integrated security, a secret store / vault, or encrypted configuration, and rotate the exposed value.
+    patterns:
+      - pattern-regex: (?i)"[^"\n]*\b(password|pwd)\s*=\s*(?!\{|\$|\*|%|<|"|;|'?\s*\+)[^;"\s]{3,}[^"\n]*"
+      - pattern-regex: (?i)"[^"\n]*\b(server|data source|host|user id|uid|database|initial catalog)\s*=[^"\n]*"
+    paths:
+      include: ["*.cs", "*.vb"]
+    metadata:
+      name: "Hardcoded Password in Connection String"
+      category: security
+      language: csharp
+      severity: HIGH
+      confidence: HIGH
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+
+  - id: csharp-plaintext-http-url
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      http:// (not https://) URL in C# code. If the application calls it, data and credentials
+      travel unencrypted - use https://.
+    patterns:
+      - pattern-regex: (?i)"http://[A-Za-z0-9\-._~%]+(:\d+)?[^"\s]*"
+      - pattern-not-regex: (?i)"http://(www\.)?([\w-]+\.)*(w3\.org|ibm\.com|xml\.org|apache\.org|xmlsoap\.org|oracle\.com|microsoft\.com|purl\.org|oasis-open\.org|ws-i\.org|openapis\.org|json-schema\.org|tempuri\.org|datacontract\.org|example\.(com|org|net)|schemas\.\w+\.\w+)\b[^"]*"
+      - pattern-not-regex: (?i)"http://(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])\b[^"]*"
+      - pattern-not-regex: (?i)\b(namespace|xmlns|Namespace|Action|ReplyAction)\s*=\s*"http://[^"]*"
+    paths:
+      include: ["*.cs", "*.vb"]
+    metadata:
+      name: "Cleartext HTTP URL"
+      category: security
+      language: csharp
+      severity: MEDIUM
+      confidence: MEDIUM
+      cwe: "CWE-319: Cleartext Transmission of Sensitive Information"
+      owasp: "A02:2021 - Cryptographic Failures"

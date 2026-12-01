@@ -1,34 +1,204 @@
+# IBM App Connect Enterprise (ACE / IIB) - ESQL rules.
+# Semgrep has no ESQL parser, so these are line-based regex rules (languages: [generic]).
+# ESQL strings use single quotes; '' inside a string is an escaped quote.
 rules:
   - id: esql-dynamic-sql-concatenation
     languages: [generic]
-    severity: WARNING
-    message: Dynamic SQL construction via string concatenation detected.
-    pattern-regex: "(?i)\\bSET\\s+[A-Za-z_][A-Za-z0-9_.]*\\s*=\\s*[^;\\n]*\\|\\|[^;\\n]*"
+    severity: ERROR
+    message: >-
+      SQL text is built by string concatenation (||). If any part comes from the message
+      (InputRoot, Environment, LocalEnvironment) this is SQL injection. Use PASSTHRU with ?
+      parameter markers, e.g. PASSTHRU('SELECT ... WHERE ID = ?', id), or ESQL SELECT on Database.
+    pattern-either:
+      - pattern-regex: (?i)'(?:[^'\n]|'')*\b(SELECT\s|INSERT\s+INTO|UPDATE\s+\w|DELETE\s+FROM|MERGE\s+INTO|WHERE\s)(?:[^'\n]|'')*'\s*\|\|
+      - pattern-regex: (?i)\|\|\s*'(?:[^'\n]|'')*\b(SELECT\s|INSERT\s+INTO|UPDATE\s+\w|DELETE\s+FROM|MERGE\s+INTO|WHERE\s)(?:[^'\n]|'')*'
     paths:
       include: ["*.esql"]
     metadata:
       severity: HIGH
-      cwe: CWE-89
-      owasp: A03:2021
-  - id: esql-hardcoded-credentials
+      language: esql
+      confidence: MEDIUM
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command"
+      owasp: "A03:2021 - Injection"
+
+  - id: esql-passthru-concatenation
     languages: [generic]
     severity: ERROR
-    message: Hardcoded credential value in ESQL source.
-    pattern-regex: "(?i)\\b(password|passwd|pwd|secret|token|api[_-]?key)\\w*\\s*=\\s*['\"][^'\"]{6,}['\"]"
+    message: >-
+      PASSTHRU runs SQL that is concatenated inside the call - SQL injection if any part comes
+      from the message. Pass values as ? parameters: PASSTHRU('... WHERE ID = ?', id).
+    pattern-regex: (?i)\bPASSTHRU\s*\(?[^;]*?\|\|[^;]*;
     paths:
       include: ["*.esql"]
     metadata:
-      severity: CRITICAL
-      cwe: CWE-798
-      owasp: A07:2021
+      severity: HIGH
+      language: esql
+      confidence: HIGH
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command"
+      owasp: "A03:2021 - Injection"
+
   - id: esql-passthru-dynamic
     languages: [generic]
     severity: WARNING
-    message: PASSTHRU executing a variable - verify the variable is not built by string concatenation.
-    pattern-regex: "(?i)\\bPASSTHRU\\s*\\(?\\s*[A-Za-z_][A-Za-z0-9_.]*"
+    message: >-
+      PASSTHRU executes SQL held in a variable. Check how the variable is built: if it is
+      concatenated with message data it is SQL injection; use ? parameter markers instead.
+    pattern-regex: (?i)\bPASSTHRU\s*\(?\s*[A-Za-z_][A-Za-z0-9_.]*\s*[,)]
     paths:
       include: ["*.esql"]
     metadata:
       severity: MEDIUM
-      cwe: CWE-89
-      owasp: A03:2021
+      language: esql
+      confidence: LOW
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command"
+      owasp: "A03:2021 - Injection"
+
+  - id: esql-eval-concatenation
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      EVAL executes ESQL text that is built by concatenation - code injection if any part comes
+      from the message. Avoid EVAL; use field references or a CASE on allowed values.
+    pattern-regex: (?i)\bEVAL\s*\([^;]*\|\|[^;]*\)
+    paths:
+      include: ["*.esql"]
+    metadata:
+      severity: HIGH
+      language: esql
+      confidence: HIGH
+      cwe: "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"
+      owasp: "A03:2021 - Injection"
+
+  - id: esql-eval-dynamic
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      EVAL executes ESQL held in a variable. Check that the variable never contains message data.
+    pattern-regex: (?i)\bEVAL\s*\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*\)
+    paths:
+      include: ["*.esql"]
+    metadata:
+      severity: MEDIUM
+      language: esql
+      confidence: LOW
+      cwe: "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"
+      owasp: "A03:2021 - Injection"
+
+  - id: esql-dynamic-database-reference
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      The schema or table name of a Database reference comes from the incoming message
+      (Database.{InputRoot...}). An attacker can point the query at any table. Map the value
+      to a fixed list of allowed names first.
+    pattern-regex: (?i)\bDatabase\s*\.\s*\{[^}]*\bInput(Root|Body|LocalEnvironment|Properties|DestinationList)\b
+    paths:
+      include: ["*.esql"]
+    metadata:
+      severity: HIGH
+      language: esql
+      confidence: HIGH
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command"
+      owasp: "A03:2021 - Injection"
+
+  - id: esql-hardcoded-credentials
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Hardcoded credential in ESQL. Store it with `mqsisetdbparms` / `mqsicredentials` or a
+      policy's securityIdentity and read it at run time; rotate the exposed value.
+    pattern-either:
+      # DECLARE dbPassword [EXTERNAL] CHARACTER 'value';   SET Environment.x.password = 'value';
+      - pattern-regex: (?i)\b(DECLARE|SET)\s+[\w.]*(password|passwd|pwd|passphrase|secret|token|api_?key|apikey)\w*\b[^;'\n]*'(?!\s*')[^'\n]{4,}'
+      # SET OutputRoot.HTTPRequestHeader.Authorization = 'Basic dXNlcjpwYXNz';
+      - pattern-regex: (?i)Authorization"?\s*=\s*'(Basic|Bearer)\s+[A-Za-z0-9+/=._\-]{8,}'
+      # 'jdbc:mysql://db/app?user=root&password=Root123'  (password inside a connection string literal)
+      - pattern-regex: (?i)'[^'\n]*[?;&](password|passwd|pwd)=(?!\$\{|\{)[^;&'\s]{3,}[^'\n]*'
+    paths:
+      include: ["*.esql"]
+    metadata:
+      severity: CRITICAL
+      language: esql
+      confidence: HIGH
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A07:2021 - Identification and Authentication Failures"
+
+  - id: esql-plaintext-http-endpoint
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      The flow sends the message to an http:// URL - data and credentials travel unencrypted.
+      Use https:// with an SSL policy / keystore.
+    pattern-regex: (?i)\b(RequestURL|WebServiceURL|\w*Url|\w*URL)\s*=\s*'http://[^'\s]+'
+    paths:
+      include: ["*.esql"]
+    metadata:
+      severity: HIGH
+      language: esql
+      confidence: HIGH
+      cwe: "CWE-319: Cleartext Transmission of Sensitive Information"
+      owasp: "A02:2021 - Cryptographic Failures"
+
+  - id: esql-ssrf-request-url-from-message
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      The HTTP Request URL is taken from the incoming message - an attacker can make the
+      flow call internal systems (SSRF). Only allow known hosts / build the URL from configuration.
+    pattern-regex: (?i)Destination\s*\.\s*(HTTP|SOAP)\s*\.\s*(RequestURL|WebServiceURL)\s*=\s*[^;]*\bInput(Root|Body|LocalEnvironment|Properties)\b
+    paths:
+      include: ["*.esql"]
+    metadata:
+      severity: HIGH
+      language: esql
+      confidence: MEDIUM
+      cwe: "CWE-918: Server-Side Request Forgery (SSRF)"
+      owasp: "A10:2021 - Server-Side Request Forgery"
+
+  - id: esql-path-traversal-file-name-from-message
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      The FileOutput / FileRead file name or directory comes from the incoming message - ../ in
+      it can read or overwrite any file. Validate it against a fixed pattern first.
+    pattern-regex: (?i)Destination\s*\.\s*File\s*\.\s*(Name|Directory|Remote\s*\.\s*\w+)\s*=\s*[^;]*\bInput(Root|Body|LocalEnvironment|Properties)\b
+    paths:
+      include: ["*.esql"]
+    metadata:
+      severity: HIGH
+      language: esql
+      confidence: MEDIUM
+      cwe: "CWE-22: Improper Limitation of a Pathname to a Restricted Directory"
+      owasp: "A01:2021 - Broken Access Control"
+
+  - id: esql-cors-allow-all-origins
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      Access-Control-Allow-Origin is set to '*' - any website can call this API from a browser.
+      Return only the allowed origins.
+    pattern-regex: (?i)Access-Control-Allow-Origin"?\s*=\s*'\*'
+    paths:
+      include: ["*.esql"]
+    metadata:
+      severity: MEDIUM
+      language: esql
+      confidence: HIGH
+      cwe: "CWE-942: Permissive Cross-domain Policy with Untrusted Domains"
+      owasp: "A05:2021 - Security Misconfiguration"
+
+  - id: esql-error-handler-swallows-all
+    languages: [generic]
+    severity: WARNING
+    message: >-
+      CONTINUE HANDLER for every SQLSTATE with an empty body - all errors (database failures,
+      security exceptions) are silently ignored and the flow continues. Log and rethrow (RESIGNAL).
+    pattern-regex: (?is)\bDECLARE\s+CONTINUE\s+HANDLER\s+FOR\s+SQLSTATE\s+LIKE\s*'%'\s*BEGIN\s*END\s*;
+    paths:
+      include: ["*.esql"]
+    metadata:
+      severity: MEDIUM
+      language: esql
+      confidence: HIGH
+      cwe: "CWE-390: Detection of Error Condition Without Action"
+      owasp: "A09:2021 - Security Logging and Monitoring Failures"

@@ -1,0 +1,88 @@
+# End-of-life dates of base images used in FROM lines (engines/docker_review.py, rule eol-base-image).
+# A FROM image whose version is past its date gets no security fixes any more.
+# Dates are the end of (free / community) support. Last reviewed: November 2026.
+# Update this file when new versions come out - no code change needed.
+#
+#   <image>:
+#     versions:  {"<version prefix>": "YYYY-MM-DD"}   matched against the tag: 3.9.18-slim -> 3.9.18, 3.9, 3
+#     codenames: {"<name in tag>": "<version>"}       e.g. bookworm -> 12 (also found inside python:3.12-bookworm)
+#     all: "YYYY-MM-DD"                               every tag of the image
+#
+# Images under mcr.microsoft.com/dotnet/... are looked up as "dotnet".
+
+images:
+  ubuntu:
+    versions: {"12.04": "2017-04-28", "14.04": "2019-04-30", "16.04": "2021-04-30", "18.04": "2023-05-31",
+               "20.04": "2025-05-31", "22.04": "2027-06-01", "24.04": "2029-06-01",
+               "16.10": "2017-07-20", "17.04": "2018-01-13", "17.10": "2018-07-19", "18.10": "2019-07-18",
+               "19.04": "2020-01-23", "19.10": "2020-07-17", "20.10": "2021-07-22", "21.04": "2022-01-20",
+               "21.10": "2022-07-14", "22.10": "2023-07-20", "23.04": "2024-01-25", "23.10": "2024-07-11",
+               "24.10": "2025-07-10", "25.04": "2026-01-15", "25.10": "2026-07-09"}
+    codenames: {precise: "12.04", trusty: "14.04", xenial: "16.04", bionic: "18.04", focal: "20.04",
+                jammy: "22.04", noble: "24.04", mantic: "23.10", lunar: "23.04", kinetic: "22.10",
+                oracular: "24.10", plucky: "25.04", questing: "25.10"}
+  debian:
+    versions: {"7": "2018-05-31", "8": "2020-06-30", "9": "2022-06-30", "10": "2024-06-30", "11": "2026-08-31",
+               "12": "2028-06-30", "13": "2030-06-30"}
+    codenames: {wheezy: "7", jessie: "8", stretch: "9", buster: "10", bullseye: "11", bookworm: "12", trixie: "13"}
+  centos:
+    all: "2024-06-30"                 # CentOS Linux is discontinued (8: 2021-12-31, 7: 2024-06-30)
+  alpine:
+    versions: {"3.12": "2022-05-01", "3.13": "2022-11-01", "3.14": "2023-05-01", "3.15": "2023-11-01",
+               "3.16": "2024-05-23", "3.17": "2024-11-22", "3.18": "2025-05-09", "3.19": "2025-11-01",
+               "3.20": "2026-04-01", "3.21": "2026-11-01", "3.22": "2027-05-01", "3.23": "2027-11-01"}
+  node:
+    versions: {"8": "2019-12-31", "10": "2021-04-30", "11": "2019-06-01", "12": "2022-04-30", "13": "2020-06-01",
+               "14": "2023-04-30", "15": "2021-06-01", "16": "2023-09-11", "17": "2022-06-01", "18": "2025-04-30",
+               "19": "2023-06-01", "20": "2026-04-30", "21": "2024-06-01", "22": "2027-04-30", "23": "2025-06-01",
+               "24": "2028-04-30", "25": "2026-06-01"}
+  python:
+    versions: {"2": "2020-01-01", "3.5": "2020-09-30", "3.6": "2021-12-23", "3.7": "2023-06-27",
+               "3.8": "2024-10-07", "3.9": "2025-10-31", "3.10": "2026-10-31", "3.11": "2027-10-31",
+               "3.12": "2028-10-31", "3.13": "2029-10-31"}
+  golang:
+    versions: {"1.18": "2023-02-01", "1.19": "2023-08-08", "1.20": "2024-02-06", "1.21": "2024-08-13",
+               "1.22": "2025-02-11", "1.23": "2025-08-12", "1.24": "2026-02-10", "1.25": "2026-08-11",
+               "1.26": "2027-02-01"}
+  php:
+    versions: {"5": "2018-12-31", "7.0": "2019-01-10", "7.1": "2019-12-01", "7.2": "2020-11-30",
+               "7.3": "2021-12-06", "7.4": "2022-11-28", "8.0": "2023-11-26", "8.1": "2025-12-31",
+               "8.2": "2026-12-31", "8.3": "2027-12-31", "8.4": "2028-12-31"}
+  ruby:
+    versions: {"2": "2023-03-31", "3.0": "2024-04-23", "3.1": "2025-03-31", "3.2": "2026-03-31",
+               "3.3": "2027-03-31"}
+  dotnet:
+    versions: {"1": "2019-06-27", "2": "2021-08-21", "3.0": "2020-03-03", "3.1": "2022-12-13", "5.0": "2022-05-10",
+               "6.0": "2024-11-12", "7.0": "2024-05-14", "8.0": "2026-11-10", "9.0": "2026-11-10",
+               "10.0": "2028-11-14"}
+  tomcat:
+    versions: {"6": "2016-12-31", "7": "2021-03-31", "8.0": "2018-06-30", "8.5": "2024-03-31", "10.0": "2022-10-31"}
+  mysql:
+    versions: {"5.5": "2018-12-31", "5.6": "2021-02-28", "5.7": "2023-10-31", "8.0": "2026-04-30"}
+  mariadb:
+    versions: {"10.3": "2023-05-25", "10.4": "2024-06-18", "10.5": "2025-06-24", "10.6": "2026-07-06",
+               "10.11": "2028-02-16"}
+  postgres:
+    versions: {"9": "2021-11-11", "10": "2022-11-10", "11": "2023-11-09", "12": "2024-11-21", "13": "2025-11-13",
+               "14": "2026-11-12", "15": "2027-11-11", "16": "2028-11-09"}
+  mongo:
+    versions: {"3": "2021-04-30", "4.0": "2022-04-30", "4.2": "2023-04-30", "4.4": "2024-02-29",
+               "5.0": "2024-10-31", "6.0": "2025-07-31", "7.0": "2027-08-31"}
+  redis:
+    versions: {"5": "2022-04-30", "6.0": "2023-07-31", "6.2": "2025-02-28", "7.0": "2025-02-28"}
+  nginx:
+    versions: {"1.18": "2021-04-20", "1.20": "2022-05-24", "1.22": "2023-04-11", "1.24": "2024-04-23",
+               "1.26": "2025-04-23"}
+  httpd:
+    versions: {"2.2": "2018-01-01"}
+
+# Images that are deprecated as a whole (no updates whatever the tag)
+deprecated:
+  openjdk: "The official 'openjdk' image is deprecated and no longer updated (since 2022). Use eclipse-temurin, amazoncorretto or another maintained OpenJDK build."
+  adoptopenjdk: "The 'adoptopenjdk' image was replaced by eclipse-temurin in 2021 and gets no updates."
+  java: "The 'java' image is deprecated since 2017."
+  centos: "CentOS Linux is discontinued. Use a maintained base (Rocky Linux, AlmaLinux, UBI, Debian, Ubuntu)."
+
+# Java: only LTS versions get long-term updates; others are out of support six months after release
+java_images: [eclipse-temurin, amazoncorretto, openjdk, adoptopenjdk, sapmachine, azul/zulu-openjdk, ibm-semeru-runtimes, bellsoft/liberica-openjdk-debian]
+java_lts: [8, 11, 17, 21, 25]

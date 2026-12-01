@@ -1,0 +1,47 @@
+# High-severity (ERROR) rules taken from mobsfscan 1.2.0 (github.com/MobSF/mobsfscan, LGPL-3.0).
+# WARNING / INFO rules are left out on purpose (too many false positives).
+rules:
+- id: mobsfscan-ios-biometric-acl
+  patterns:
+  - pattern-regex: SecAccessControlCreateWithFlags\([^)\n]*\.(biometryAny|userPresence|touchIDAny)\b
+  message: Weak biometric ACL flag is associated with a key stored in Keychain. With `.biometryAny/.userPresence/.touchIDAny`
+    flag, an attacker with the ability to add a biometry to the device can authenticate as the user. Use `.biometryCurrentSet/.touchIDCurrentSet`
+    instead.
+  languages:
+  - swift
+  severity: ERROR
+  metadata:
+    cwe: cwe-305
+    masvs: auth-8
+    owasp-mobile: m1
+    reference: https://github.com/MobSF/owasp-mstg/blob/master/Document/0x06f-Testing-Local-Authentication.md#local-authentication-framework
+    confidence: HIGH
+    source: mobsfscan 1.2.0 (LGPL-3.0)
+- id: mobsfscan-ios-tls3-not-used
+  patterns:
+  - pattern-regex: TLSMinimumSupportedProtocolVersion\s*=\s*(?:tls_protocol_version_t\.)?\.?TLSv1[01]\b
+  message: The app uses TLS 1.0 or TLS 1.1. TLS 1.3 should be used instead.
+  languages:
+  - swift
+  severity: ERROR
+  metadata:
+    cwe: cwe-757
+    masvs: network-2
+    owasp-mobile: m3
+    reference: https://github.com/MobSF/owasp-mstg/blob/master/Document/0x04f-Testing-Network-Communication.md#verifying-data-encryption-on-the-network-mstg-network-1-and-mstg-network-2
+    confidence: HIGH
+    source: mobsfscan 1.2.0 (LGPL-3.0)
+- id: mobsfscan-ios-file-no-special
+  patterns:
+  - pattern-regex: (?i)\.noFileProtection\b
+  message: The file has no special protections associated with it.
+  languages:
+  - swift
+  severity: ERROR
+  metadata:
+    cwe: cwe-311
+    masvs: storage-1
+    owasp-mobile: m2
+    reference: https://github.com/MobSF/owasp-mstg/blob/master/Document/0x06d-Testing-Data-Storage.md#ios-data-storage
+    confidence: HIGH
+    source: mobsfscan 1.2.0 (LGPL-3.0)

@@ -1,0 +1,15 @@
+
+
+CREATE COMPUTE MODULE Disbursement_Status_Auth
+	CREATE FUNCTION Main() RETURNS BOOLEAN
+	BEGIN
+		
+		SET OutputRoot.JSON.Data.response_code = Environment.Variables.responseCode;
+		SET OutputRoot.JSON.Data.response_desc = Environment.Variables.responseDesc;
+		
+		SET OutputRoot.JSON.Data.info.rrn = Environment.Variables.ReqMsg.rrn; 
+		
+		RETURN TRUE;
+	END;
+
+END MODULE;

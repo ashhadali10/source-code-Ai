@@ -1,0 +1,322 @@
+# Android app code rules (run on the Java that jadx decompiles from an .apk, and on Android source projects).
+# Only high-precision patterns: each one is a concrete insecure API use, not a "review this" hint.
+# TLS trust-all / hostname verifiers, static keys and weak ciphers are already covered by rules/java/custom.yml
+# and the registry packs; they are not repeated here.
+rules:
+  - id: android-webview-ssl-error-proceed
+    languages: [java]
+    severity: ERROR
+    message: >-
+      The WebView ignores TLS certificate errors (onReceivedSslError calls handler.proceed()). Any
+      network attacker can then read and change the page and everything the user types into it.
+      Call handler.cancel() (the default) and fix the server certificate instead.
+    metadata:
+      name: "WebView Ignores TLS Certificate Errors"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-295: Improper Certificate Validation"
+      owasp: "MASVS-NETWORK-1"
+      fix: "Remove the onReceivedSslError override (or call handler.cancel())."
+    patterns:
+      - pattern-inside: |
+          $RET onReceivedSslError($T1 $V, $T2 $H, $T3 $E) { ... }
+      - pattern: $H.proceed();
+
+  - id: android-webview-file-url-access
+    languages: [java]
+    severity: ERROR
+    message: >-
+      The WebView lets pages loaded from file:// URLs read other files or any web origin
+      (setAllowFileAccessFromFileURLs / setAllowUniversalAccessFromFileURLs = true). A malicious or
+      injected local HTML file can steal the app's private files and session data.
+    metadata:
+      name: "WebView Universal File Access Enabled"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-200: Exposure of Sensitive Information to an Unauthorized Actor"
+      owasp: "MASVS-PLATFORM-2"
+      fix: "Remove these calls (the default is false since API 16)."
+    pattern-either:
+      - pattern: $S.setAllowFileAccessFromFileURLs(true)
+      - pattern: $S.setAllowUniversalAccessFromFileURLs(true)
+
+  - id: android-webview-debugging-enabled
+    languages: [java]
+    severity: WARNING
+    message: >-
+      WebView remote debugging is switched on in the shipped code (setWebContentsDebuggingEnabled(true)).
+      Anyone with USB / adb access can inspect and change the WebView content, cookies and storage.
+    metadata:
+      name: "WebView Debugging Enabled in Release Code"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-489: Active Debug Code"
+      owasp: "MASVS-RESILIENCE-4"
+      fix: "Call it only inside if (BuildConfig.DEBUG) { ... } so release builds drop it."
+    patterns:
+      - pattern: WebView.setWebContentsDebuggingEnabled(true)
+      - pattern-not-inside: |
+          if (<... BuildConfig.DEBUG ...>) { ... }
+
+  - id: android-webview-javascript-interface
+    languages: [java]
+    severity: WARNING
+    message: >-
+      A Java object is exposed to JavaScript in a WebView (addJavascriptInterface). Every page the
+      WebView shows - including third-party or injected content - can call its @JavascriptInterface
+      methods. Load only your own https:// content in this WebView and expose only harmless methods.
+    metadata:
+      name: "WebView JavaScript Bridge Exposed"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-749: Exposed Dangerous Method or Function"
+      owasp: "MASVS-PLATFORM-2"
+      fix: "Restrict the WebView to trusted https:// URLs (check the URL in shouldOverrideUrlLoading) and keep the bridge minimal."
+    pattern: $W.addJavascriptInterface($OBJ, $NAME)
+
+  - id: android-webview-loads-http-url
+    languages: [java]
+    severity: WARNING
+    message: >-
+      The WebView loads a page over http:// - the page and anything the user enters can be read and
+      changed on the network.
+    metadata:
+      name: "WebView Loads Cleartext HTTP Page"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-319: Cleartext Transmission of Sensitive Information"
+      owasp: "MASVS-NETWORK-1"
+      fix: "Use an https:// URL."
+    patterns:
+      - pattern: $W.loadUrl("$URL", ...)
+      - metavariable-regex:
+          metavariable: $URL
+          regex: ^http://(?!localhost|127\.0\.0\.1|10\.0\.2\.2)
+
+  - id: android-world-readable-writable-storage
+    languages: [java]
+    severity: ERROR
+    message: >-
+      A file or SharedPreferences store is created MODE_WORLD_READABLE / MODE_WORLD_WRITEABLE. Every
+      other app on the device can read (or change) it.
+    metadata:
+      name: "World-Readable / World-Writable App Data"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-732: Incorrect Permission Assignment for Critical Resource"
+      owasp: "MASVS-STORAGE-2"
+      fix: "Use Context.MODE_PRIVATE (0); share data through a ContentProvider / FileProvider with permissions."
+    pattern-either:
+      - pattern: $C.openFileOutput($N, Context.MODE_WORLD_READABLE)
+      - pattern: $C.openFileOutput($N, Context.MODE_WORLD_WRITEABLE)
+      - pattern: $C.getSharedPreferences($N, Context.MODE_WORLD_READABLE)
+      - pattern: $C.getSharedPreferences($N, Context.MODE_WORLD_WRITEABLE)
+      - pattern: $C.openOrCreateDatabase($N, Context.MODE_WORLD_READABLE, ...)
+      - pattern: $C.openOrCreateDatabase($N, Context.MODE_WORLD_WRITEABLE, ...)
+      # jadx writes the constants as numbers: 1 = WORLD_READABLE, 2 = WORLD_WRITEABLE, 3 = both
+      - patterns:
+          - pattern-either:
+              - pattern: $C.openFileOutput($N, $M)
+              - pattern: $C.getSharedPreferences($N, $M)
+              - pattern: $C.openOrCreateDatabase($N, $M, ...)
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^[123]$
+
+  - id: android-intent-redirection
+    languages: [java]
+    severity: ERROR
+    message: >-
+      An Intent received from outside (getParcelableExtra) is started as-is. Another app can make this
+      app open its private (non-exported) activities or grant itself URI permissions to the app's files.
+    metadata:
+      name: "Intent Redirection"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-940: Improper Verification of Source of a Communication Channel"
+      owasp: "MASVS-PLATFORM-1"
+      fix: "Do not start Intents taken from extras; if needed, check the target component (getComponent / resolveActivity) against an allow-list and strip URI-grant flags."
+    pattern-either:
+      - pattern: $A.startActivity((Intent) $I.getParcelableExtra(...))
+      - pattern: startActivity((Intent) $I.getParcelableExtra(...))
+      - pattern: $A.startActivity($I.getParcelableExtra(...))
+      - pattern: startActivity($I.getParcelableExtra(...))
+      - pattern: $A.startService((Intent) $I.getParcelableExtra(...))
+      - pattern: startService((Intent) $I.getParcelableExtra(...))
+      - pattern: $A.sendBroadcast((Intent) $I.getParcelableExtra(...))
+      - pattern: sendBroadcast((Intent) $I.getParcelableExtra(...))
+
+  - id: android-pending-intent-implicit-mutable
+    languages: [java]
+    severity: WARNING
+    message: >-
+      A PendingIntent is built from an empty (implicit) Intent without FLAG_IMMUTABLE. The app that
+      receives it can fill in the target and act with this app's identity and permissions.
+    metadata:
+      name: "Mutable PendingIntent With Implicit Intent"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-927: Use of Implicit Intent for Sensitive Communication"
+      owasp: "MASVS-PLATFORM-1"
+      fix: "Give the Intent an explicit component (setClass / setPackage) and use PendingIntent.FLAG_IMMUTABLE."
+    pattern-either:
+      - pattern: PendingIntent.getActivity($C, $R, new Intent(), 0)
+      - pattern: PendingIntent.getService($C, $R, new Intent(), 0)
+      - pattern: PendingIntent.getBroadcast($C, $R, new Intent(), 0)
+
+  - id: android-sqlite-raw-query-concatenation
+    languages: [java]
+    severity: WARNING
+    message: >-
+      An SQLite query is built by joining strings with a variable (rawQuery / execSQL). If that value comes
+      from the user, an Intent or a ContentProvider caller, the query can be changed (SQL injection).
+    metadata:
+      name: "SQL Injection in Local SQLite Query"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-89: SQL Injection"
+      owasp: "MASVS-CODE-4"
+      fix: "Use ? placeholders: db.rawQuery(\"... WHERE name = ?\", new String[]{name})."
+    patterns:
+      - pattern-either:
+          - pattern: $DB.rawQuery("$Q" + $X, ...)
+          - pattern: $DB.rawQuery("$Q" + $X + $Y, ...)
+          - pattern: $DB.execSQL("$Q" + $X)
+          - pattern: $DB.execSQL("$Q" + $X + $Y)
+          # query first built in a local variable, then run (how jadx usually writes it)
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      $T $S = "$Q" + $X;
+                      ...
+                  - pattern-inside: |
+                      $T $S = "$Q" + $X + $Y;
+                      ...
+                  - pattern-inside: |
+                      $T $S = "$Q" + $X + $Y + $Z;
+                      ...
+                  - pattern-inside: |
+                      $T $S = "$Q" + $X + $Y + $Z + $W;
+                      ...
+                  - pattern-inside: |
+                      $T $S = "$Q" + $X + $Y + $Z + $W + $V;
+                      ...
+              - pattern-either:
+                  - pattern: $DB.rawQuery($S, ...)
+                  - pattern: $DB.execSQL($S)
+      - metavariable-regex:
+          metavariable: $Q
+          regex: (?i)^\s*(select|insert|update|delete|replace)\b
+      # TABLE_NAME / Contract.COLUMN constants are fixed text, not input
+      - metavariable-regex:
+          metavariable: $X
+          regex: ^(?!"|(?:[\w$]+\.)*[A-Z][A-Z0-9_]*$|\d+$)
+
+  - id: android-sensitive-data-in-shared-preferences
+    languages: [java]
+    severity: WARNING
+    message: >-
+      A password / PIN / token is saved in plain SharedPreferences. That is an unencrypted XML file in the
+      app folder: it ends up in backups and can be read on rooted or debuggable devices.
+    metadata:
+      name: "Sensitive Data in Plain SharedPreferences"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-312: Cleartext Storage of Sensitive Information"
+      owasp: "MASVS-STORAGE-1"
+      fix: "Do not store passwords at all; keep tokens in EncryptedSharedPreferences or encrypt them with a key from the Android Keystore."
+    patterns:
+      - pattern-either:
+          - pattern: $C.getSharedPreferences(...).edit().putString($K, ...)
+          - pattern: getSharedPreferences(...).edit().putString($K, ...)
+          - pattern: PreferenceManager.getDefaultSharedPreferences(...).edit().putString($K, ...)
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      $T $E = $C.getSharedPreferences(...).edit();
+                      ...
+                  - pattern-inside: |
+                      $T $E = getSharedPreferences(...).edit();
+                      ...
+                  - pattern-inside: |
+                      $T $E = PreferenceManager.getDefaultSharedPreferences(...).edit();
+                      ...
+              - pattern: $E.putString($K, ...)
+      - metavariable-regex:
+          metavariable: $K
+          regex: (?i)^"(?!.*(fcm|gcm|push|firebase|device|notification|install|referr|csrf|type|hint|label|expir|name))[a-z0-9_.]*(password|passwd|pwd|passcode|pincode|pin_code|mpin|tpin|\bpin|_pin|cvv|cardnumber|card_number|access_?token|auth_?token|refresh_?token|session_?(id|token)|secret|private_?key|^"token)[a-z0-9_.]*"$
+
+  - id: android-sensitive-data-logged
+    languages: [java]
+    severity: WARNING
+    message: >-
+      A password / PIN / OTP / token value is written to the Android log. Logs are kept on the device and
+      can be read through adb, bug reports and (on old Android) by other apps.
+    metadata:
+      name: "Sensitive Data Written to Log"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-532: Insertion of Sensitive Information into Log File"
+      owasp: "MASVS-STORAGE-2"
+      fix: "Remove the log call or log a masked value; strip Log.* from release builds with R8 (-assumenosideeffects)."
+    patterns:
+      - pattern-either:
+          - pattern: Log.$F($TAG, $MSG)
+          - pattern: Log.$F($TAG, $MSG, $T)
+      - metavariable-regex:
+          metavariable: $F
+          regex: ^(v|d|i|w|e|wtf)$
+      - metavariable-regex:
+          metavariable: $MSG
+          regex: (?is)^(?!.*\+\s*[\w$.]*\b(is|has|should|can)[A-Z]\w*\(\)).*(".*\b(password|passwd|pwd|passcode|pin ?code|mpin|tpin|pin|otp|cvv|card ?number|access[_ ]?token|auth[_ ]?token|refresh[_ ]?token|session[_ ]?id|secret)\s*[:=]?\s*"\s*\+|\+\s*[\w$.]*?\b\w*(password|passwd|pwd|passcode|mpin|tpin|pin|otp|cvv|token|secret)(\(\))?\s*(\+|$))
+
+  - id: android-hardcoded-key-bytes
+    languages: [java]
+    severity: ERROR
+    message: >-
+      An encryption key is built from a byte array written in the code. Anyone who unpacks the app has
+      the key and can decrypt the data it protects.
+    metadata:
+      name: "Hard-coded Encryption Key (byte array)"
+      category: security
+      language: java
+      confidence: HIGH
+      cwe: "CWE-321: Use of Hard-coded Cryptographic Key"
+      owasp: "MASVS-CRYPTO-2"
+      fix: "Generate the key in the Android Keystore (KeyGenerator with AndroidKeyStore) and never ship keys in the APK."
+    pattern-either:
+      - pattern: new SecretKeySpec(new byte[]{...}, ...)
+      - pattern: new IvParameterSpec(new byte[]{...})
+
+  - id: android-external-storage-sensitive-write
+    languages: [java]
+    severity: WARNING
+    message: >-
+      A file with a sensitive-looking name is written to shared external storage, which other apps and
+      anyone with the device can read.
+    metadata:
+      name: "Sensitive File on External Storage"
+      category: security
+      language: java
+      confidence: MEDIUM
+      cwe: "CWE-922: Insecure Storage of Sensitive Information"
+      owasp: "MASVS-STORAGE-1"
+      fix: "Keep it in the app's internal storage (getFilesDir) or encrypt it with a Keystore key."
+    patterns:
+      - pattern-either:
+          - pattern: new File(Environment.getExternalStorageDirectory(), $NAME)
+          - pattern: new File(Environment.getExternalStoragePublicDirectory(...), $NAME)
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: (?i)^"[^"]*(password|passwd|credential|secret|token|\.db"$|\.sqlite"$|\.realm"$)

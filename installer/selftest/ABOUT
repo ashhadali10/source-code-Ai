@@ -1,0 +1,2 @@
+Self-test project used by the update package: every file contains planted issues on purpose.
+lib/customer-jcn.jar = own-code jar (decompile test); the build adds jackson-databind-2.15.2.jar (known CVEs, Trivy jar test).

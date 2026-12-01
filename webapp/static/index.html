@@ -1,0 +1,746 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bank AL Habib - Source Code Review Tool</title>
+<style>
+:root{--ink:#202020;--muted:#5a5a5a;--line:#e3e8e5;--bg:#f3f6f4;--card:#fff;--brand:#15804f;--brand2:#0f6a40;--gold:#fbaf40;--green2:#00a25b;
+--ok:#059669;--warn:#d97706;--bad:#dc2626;--CRITICAL:#b91c1c;--HIGH:#ea580c;--MEDIUM:#ca8a04;--LOW:#2563eb;--INFO:#6b7280}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,Segoe UI,Roboto,Arial,sans-serif;background:var(--bg);color:var(--ink);font-size:15px}
+header{background:linear-gradient(90deg,#0c5a36,#15804f 60%,#00a25b);color:#fff;padding:12px 22px;display:flex;align-items:center;gap:18px;flex-wrap:wrap;border-bottom:4px solid var(--gold)}
+header .brand{margin-right:auto;display:flex;align-items:center;gap:12px}
+header .brand .mark{width:38px;height:38px;border-radius:9px;background:#fff;color:var(--brand);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:15px;letter-spacing:-.5px;box-shadow:0 0 0 2px var(--gold) inset}
+header .brand .mark img{width:34px;height:34px;object-fit:contain}
+header .brand .t1{font-size:17px;font-weight:700;letter-spacing:.2px;line-height:1.1}
+header .brand .t2{font-size:12px;color:#d9f2e4;letter-spacing:.4px}
+header nav a{color:#e3f5ea;text-decoration:none;margin-left:14px;font-size:14px;padding:6px 2px;border-bottom:2px solid transparent}
+header nav a.on,header nav a:hover{color:#fff;border-bottom-color:var(--gold)}
+header .who{font-size:13px;opacity:.9}
+main{max-width:1100px;margin:22px auto;padding:0 16px 40px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;margin-bottom:18px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+h1{font-size:23px;margin:4px 0 8px} h2{font-size:17px;margin:4px 0 12px} h3{font-size:15px;margin:14px 0 8px}
+.muted{color:var(--muted);font-size:13px} .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+@media(max-width:760px){.steps{grid-template-columns:1fr}}
+.step{border:1px dashed #a7d7bd;border-radius:12px;padding:14px;background:#f3faf6}
+.step b{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;background:var(--brand);color:#fff;margin-right:6px}
+button,.btn{background:var(--brand);color:#fff;border:0;border-radius:9px;padding:10px 16px;font-size:14px;cursor:pointer;text-decoration:none;display:inline-block}
+button:hover,.btn:hover{background:var(--brand2)} button.ghost,.btn.ghost{background:#fff;color:var(--brand);border:1px solid #a7d7bd}
+button.ghost:hover,.btn.ghost:hover{background:#eef8f2} button:disabled{background:#9ca3af;cursor:not-allowed}
+button.danger{background:var(--bad)}
+input[type=text],input[type=password],select,textarea{border:1px solid #d1d5db;border-radius:9px;padding:9px 11px;font-size:14px;width:100%;background:#fff}
+input[type=text]:focus,input[type=password]:focus,select:focus{outline:2px solid #b9e3cb;border-color:var(--brand)}
+label{font-size:13px;color:var(--muted);display:block;margin-bottom:5px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{font-size:12px;text-transform:uppercase;letter-spacing:.4px;color:var(--muted);background:#fafafa}
+td.loc{font-family:Consolas,Menlo,monospace;font-size:12px;word-break:break-all;color:#374151}
+.tag{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;color:#fff}
+.sev{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700;color:#fff}
+.st-QUEUED{background:#6b7280}.st-RUNNING{background:var(--warn)}.st-DONE{background:var(--ok)}.st-FAILED{background:var(--bad)}
+.cards{display:flex;gap:12px;flex-wrap:wrap;margin:6px 0 4px}
+.stat{flex:1;min-width:120px;border:1px solid var(--line);border-radius:12px;padding:12px;text-align:center;background:#fff}
+.stat b{display:block;font-size:24px}
+.dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.dl a{display:block;border:1px solid var(--line);border-radius:11px;padding:12px 14px;text-decoration:none;color:var(--ink);background:#fff}
+.dl a:hover{border-color:var(--brand);background:#f3faf6} .dl a b{display:block;margin-bottom:3px;color:var(--brand)}
+.tabs{display:flex;gap:6px;border-bottom:1px solid var(--line);margin-bottom:12px}
+.tabs button{background:none;color:var(--muted);border-radius:0;padding:9px 14px;border-bottom:2px solid transparent}
+.tabs button.on{color:var(--brand);border-bottom-color:var(--brand);background:none}
+.tabs button:hover{background:none;color:var(--brand)}
+.login{max-width:420px;margin:60px auto;border-top:5px solid var(--brand)}
+.login .lhead{text-align:center;margin-bottom:14px}
+.login .lmark{width:64px;height:64px;margin:0 auto 10px;border-radius:14px;background:var(--brand);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:22px;box-shadow:0 0 0 3px var(--gold)}
+.login .lmark img{width:58px;height:58px;object-fit:contain;background:#fff;border-radius:12px}
+.login .bank{font-size:22px;font-weight:800;color:var(--brand);letter-spacing:.2px}
+.login .tool{font-size:15px;font-weight:600;color:var(--ink);margin-top:2px}
+.login .unit{font-size:12px;color:var(--muted);margin-top:4px;text-transform:uppercase;letter-spacing:.8px}
+.login .gold{height:3px;width:60px;background:var(--gold);margin:12px auto 0;border-radius:3px}
+.notice{padding:10px 14px;border-radius:10px;font-size:14px;margin:10px 0}
+.notice.err{background:#fef2f2;color:#991b1b}.notice.ok{background:#e8f6ee;color:#0c5a36}.notice.info{background:#fff7e8;color:#7a4b00}
+.bar{height:10px;background:#e5e7eb;border-radius:999px;overflow:hidden;margin:8px 0}
+.bar div{height:100%;background:var(--brand);width:0;transition:width .3s}
+pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:10px;font-size:12px;overflow:auto;max-height:260px;white-space:pre-wrap}
+.drop{border:2px dashed #93c5fd;border-radius:14px;padding:22px;text-align:center;background:#f8faff}
+.hide{display:none!important}
+.spin{display:inline-block;width:14px;height:14px;border:2px solid #fff;border-right-color:transparent;border-radius:50%;animation:s 1s linear infinite;vertical-align:-2px;margin-right:6px}
+@keyframes s{to{transform:rotate(360deg)}}
+footer{color:var(--muted);font-size:12px;text-align:center;margin-top:30px}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><div class="mark" id="bankMark">BAH</div><div><div class="t1">Bank AL Habib</div><div class="t2">Source Code Review Tool</div></div></div>
+  <nav id="nav" class="hide">
+    <a href="#/home" data-r="home">Scan</a>
+    <a href="#/reports" data-r="reports" class="hide">Reports</a>
+    <a href="#/activity" data-r="activity" class="hide">Activity</a>
+    <a href="#/users" data-r="users" class="hide">Users</a>
+    <a href="#/help" data-r="help">How to use</a>
+  </nav>
+  <div class="who" id="who"></div>
+  <button class="ghost hide" id="logout" style="background:transparent;color:#fff;border-color:#93c5fd">Log out</button>
+</header>
+<main id="app"><div class="muted">Loading...</div></main>
+<footer>Bank AL Habib Limited &middot; Information Security &middot; Source Code Review Tool &middot; internal use only &middot; files stay on this server</footer>
+
+<script>
+"use strict";
+const S = { me: null, csrf: "", timer: null };
+let LOGO = false;                       // webapp/static/logo.png (the official logo, optional) is used when present
+fetch("/static/logo.png", { method: "GET" }).then(r => {
+  if (r.ok) { LOGO = true; const m = document.getElementById("bankMark"); if (m) m.innerHTML = '<img src="/static/logo.png" alt="Bank AL Habib">';
+              const l = document.querySelector(".login .lmark"); if (l) l.innerHTML = '<img src="/static/logo.png" alt="Bank AL Habib">'; }
+}).catch(() => {});
+const SEVS = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"];
+const STATUSES = { OPEN: "Not fixed", FIXED: "Fixed", FALSE_POSITIVE: "False positive", ACCEPTED_RISK: "Accepted risk" };
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const when = (t) => t ? new Date(t).toLocaleString() : "-";
+
+async function api(method, url, body) {
+  const opt = { method, headers: {}, credentials: "same-origin" };
+  if (body !== undefined) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
+  if (method !== "GET" && S.csrf) opt.headers["X-CSRF"] = S.csrf;
+  const r = await fetch(url, opt);
+  const text = await r.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { error: text.slice(0, 200) }; }
+  if (!r.ok) {
+    if (r.status === 401 && url !== "/api/login") { S.me = null; S.csrf = ""; showLogin("Your session ended. Please log in again."); }
+    throw new Error(data.error || ("error " + r.status));
+  }
+  return data;
+}
+
+function notice(kind, msg) {
+  const box = $("#notice");
+  if (!box) return;
+  box.className = "notice " + kind;
+  box.textContent = msg;
+  box.classList.remove("hide");
+  clearTimeout(box._t);
+  box._t = setTimeout(() => box.classList.add("hide"), 6000);
+}
+
+function sevBadge(s) {
+  const c = { CRITICAL: "CRITICAL", HIGH: "HIGH", MEDIUM: "MEDIUM", LOW: "LOW", INFO: "INFO" }[s] || "INFO";
+  return `<span class="sev" style="background:var(--${c})">${esc(s)}</span>`;
+}
+function statusBadge(st) { return `<span class="tag st-${esc(st)}">${esc(st)}</span>`; }
+
+function setNav(me) {
+  $("#nav").classList.remove("hide");
+  $("#logout").classList.remove("hide");
+  $("#who").textContent = `${me.username} (${me.role})`;
+  const r = me.role;
+  document.querySelector('[data-r="activity"]').classList.toggle("hide", !(r === "admin" || r === "security"));
+  document.querySelector('[data-r="users"]').classList.toggle("hide", r !== "admin");
+  document.querySelector('[data-r="reports"]').classList.toggle("hide", !(r === "admin" || r === "security"));
+}
+
+function go(route) { location.hash = "#/" + route; }
+
+// ───────────────────────────── login ─────────────────────────────
+function showLogin(msg) {
+  stopTimer();
+  $("#nav").classList.add("hide"); $("#logout").classList.add("hide"); $("#who").textContent = "";
+  $("#app").innerHTML = `
+    <div class="card login">
+      <div class="lhead">
+        <div class="lmark">${LOGO ? `<img src="/static/logo.png" alt="Bank AL Habib">` : "BAH"}</div>
+        <div class="bank">Bank AL Habib</div>
+        <div class="tool">Source Code Review Tool</div>
+        <div class="unit">Information Security &middot; Application Security</div>
+        <div class="gold"></div>
+      </div>
+      <p class="muted" style="text-align:center">Log in with the username and password given by the security team.</p>
+      <div id="notice" class="notice err ${msg ? "" : "hide"}">${esc(msg || "")}</div>
+      <form id="lf">
+        <label>Username</label><input type="text" id="lu" autocomplete="username" required>
+        <div style="height:12px"></div>
+        <label>Password</label><input type="password" id="lp" autocomplete="current-password" required>
+        <div style="height:16px"></div>
+        <button type="submit" style="width:100%">Log in</button>
+      </form>
+    </div>`;
+  $("#lu").focus();
+  $("#lf").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const d = await api("POST", "/api/login", { username: $("#lu").value.trim(), password: $("#lp").value });
+      S.me = d.user; S.csrf = d.csrf;
+      setNav(S.me);
+      if (!location.hash || location.hash === "#/login") location.hash = "#/home"; else route();
+    } catch (err) { showLogin(err.message); }
+  });
+}
+
+// ───────────────────────────── home: upload + scans ─────────────────────────────
+function viewHome() {
+  $("#app").innerHTML = `
+    <h1>Scan a project</h1>
+    <div class="steps" style="margin-bottom:18px">
+      <div class="step"><b>1</b><strong>Choose</strong><div class="muted">A folder, a .zip, .rar, .7z, .jar, a mobile app (.apk / .ipa) or a single file.</div></div>
+      <div class="step"><b>2</b><strong>Scan</strong><div class="muted">The scan runs on this server. It can take a few minutes.</div></div>
+      <div class="step"><b>3</b><strong>Download</strong><div class="muted">Pick what goes in the report, then download it.</div></div>
+    </div>
+    <div id="notice" class="notice hide"></div>
+    <div class="card">
+      <h2>1. Choose what to upload</h2>
+      <div class="row" style="margin-bottom:12px">
+        <div style="flex:2;min-width:220px"><label>Project name (shown in the reports)</label><input type="text" id="pname" placeholder="e.g. Payments-Service-v2"></div>
+      </div>
+      <div class="drop">
+        <div class="row" style="justify-content:center">
+          <label class="btn ghost" style="cursor:pointer">Choose a folder<input type="file" id="fdir" webkitdirectory directory multiple hidden></label>
+          <label class="btn ghost" style="cursor:pointer">Choose files / zip / rar / apk / ipa<input type="file" id="ffiles" multiple hidden></label>
+        </div>
+        <div class="muted" style="margin-top:10px" id="picked">Nothing chosen yet.</div>
+      </div>
+      <div class="bar hide" id="pbar"><div id="pfill"></div></div>
+      <div class="row" style="margin-top:14px">
+        <button id="bUpload" disabled>Upload</button>
+        <span class="muted" id="upMsg"></span>
+      </div>
+    </div>
+    <div class="card hide" id="startCard">
+      <h2>2. Start the scan</h2>
+      <p class="muted" id="startInfo"></p>
+      <div class="row" style="gap:18px;margin:4px 0 10px">
+        <label style="display:inline-flex;gap:6px;align-items:center"><input type="radio" name="stype" value="full" checked> Full scan</label>
+        <label style="display:inline-flex;gap:6px;align-items:center"><input type="radio" name="stype" value="reval"> Revalidation (check what was fixed)</label>
+      </div>
+      <div id="revalBox" class="hide" style="margin-bottom:12px">
+        <label>Finding IDs to check - one per line or separated by commas (e.g. FIND-00328B12...)</label>
+        <textarea id="revalIds" rows="4" placeholder="FIND-..." style="width:100%;font-family:monospace"></textarea>
+        <p class="muted" style="margin:6px 0">Or leave the IDs empty and choose the severities to check (for example only High, if the developer fixed the High findings):</p>
+        <div class="row" style="gap:14px">${SEVS.slice(0, 4).map(s => `<label style="display:inline-flex;gap:6px;align-items:center"><input type="checkbox" class="rsev" value="${s}"> ${s.charAt(0) + s.slice(1).toLowerCase()}</label>`).join("")}</div>
+      </div>
+      <button id="bStart">Start scan</button>
+    </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between"><h2 style="margin:0">Recent scans</h2><button class="ghost" id="bRefresh">Refresh</button></div>
+      <div id="scanList" class="muted">Loading...</div>
+    </div>`;
+  let picked = [];
+  let readyUpload = null;
+  const pick = (files) => {
+    picked = Array.from(files || []);
+    const total = picked.reduce((a, f) => a + f.size, 0);
+    $("#picked").textContent = picked.length ? `${picked.length} file(s), ${(total / 1048576).toFixed(1)} MB chosen` : "Nothing chosen yet.";
+    $("#bUpload").disabled = picked.length === 0;
+    if (!$("#pname").value && picked.length) {
+      const f = picked[0];
+      $("#pname").value = f.webkitRelativePath ? f.webkitRelativePath.split("/")[0] : f.name.replace(/\.[^.]+$/, "");
+    }
+  };
+  $("#fdir").addEventListener("change", e => pick(e.target.files));
+  $("#ffiles").addEventListener("change", e => pick(e.target.files));
+  $("#bRefresh").addEventListener("click", loadScanList);
+  $("#bUpload").addEventListener("click", async () => {
+    if (!picked.length) return;
+    $("#bUpload").disabled = true;
+    $("#pbar").classList.remove("hide");
+    $("#upMsg").textContent = "Uploading...";
+    try {
+      const up = await api("POST", "/api/uploads", { name: $("#pname").value.trim() || "project" });
+      await uploadAll(up.id, picked, (sent, total, nf, files) => {
+        $("#pfill").style.width = (total ? sent / total * 100 : 100).toFixed(1) + "%";
+        $("#upMsg").textContent = `Uploading... ${nf} of ${files} files, ${(sent / 1048576).toFixed(1)} of ${(total / 1048576).toFixed(1)} MB`;
+      });
+      const fin = await api("POST", `/api/uploads/${up.id}/finish`, {});
+      readyUpload = { id: up.id, name: $("#pname").value.trim() || "project", target: fin.target };
+      $("#upMsg").textContent = "Upload finished.";
+      $("#startInfo").textContent = `"${readyUpload.name}" is ready. Click Start scan.`;
+      $("#startCard").classList.remove("hide");
+      notice("ok", "Upload finished.");
+    } catch (err) {
+      notice("err", "Upload failed: " + err.message);
+    } finally {
+      $("#bUpload").disabled = picked.length === 0;
+    }
+  });
+  const showReval = () => $("#revalBox").classList.toggle("hide", document.querySelector('input[name="stype"]:checked').value !== "reval");
+  document.querySelectorAll('input[name="stype"]').forEach(r => r.addEventListener("change", showReval));
+  try {                                   // "Revalidate shown" on a scan page fills this in
+    const pre = JSON.parse(sessionStorage.getItem("reval") || "null");
+    if (pre) {
+      sessionStorage.removeItem("reval");
+      $("#pname").value = pre.name || "";
+      document.querySelector('input[name="stype"][value="reval"]').checked = true;
+      $("#revalIds").value = (pre.ids || []).join("\n");
+      showReval();
+      notice("info", `Revalidation of ${(pre.ids || []).length} finding(s): upload the developer's new code, then Start scan.`);
+    }
+  } catch (e) {}
+  $("#bStart").addEventListener("click", async () => {
+    if (!readyUpload) return;
+    const reval = document.querySelector('input[name="stype"]:checked').value === "reval";
+    const ids = reval ? $("#revalIds").value.trim() : "";
+    const sevs = reval ? [...document.querySelectorAll(".rsev:checked")].map(c => c.value) : [];
+    if (reval && !ids && !sevs.length) { notice("err", "Revalidation: enter the finding IDs or tick at least one severity."); return; }
+    $("#bStart").disabled = true;
+    try {
+      const d = await api("POST", "/api/scans", { upload_id: readyUpload.id, name: readyUpload.name, revalidate: ids, severities: sevs });
+      go("scan/" + d.id);
+    } catch (err) { notice("err", err.message); $("#bStart").disabled = false; }
+  });
+  loadScanList();
+  S.timer = setInterval(loadScanList, 8000);
+}
+
+// Folders not needed for a security scan (version-control history, IDE caches): skipped, they can hold
+// tens of thousands of files.
+const SKIP_DIRS = new Set([".git", ".svn", ".hg", ".idea", ".vs", "__pycache__", ".gradle", ".DS_Store"]);
+const BATCH_BYTES = 8 * 1048576, BATCH_FILES = 400, BIG_FILE = 8 * 1048576, PARALLEL = 4;
+
+// Small files go many-per-request (/batch); big files go one per request (PUT). PARALLEL requests at a time.
+async function uploadAll(uid, files, onProgress) {
+  const keep = files.filter(f => !(f.webkitRelativePath || "").split("/").slice(0, -1).some(p => SKIP_DIRS.has(p)));
+  if (!keep.length) throw new Error("nothing to upload (only .git / IDE folders were chosen)");
+  const tasks = [];
+  let cur = [], curBytes = 0;
+  for (const f of keep) {
+    if (f.size >= BIG_FILE) { tasks.push({ big: f, size: f.size, n: 1 }); continue; }
+    if (cur.length && (curBytes + f.size > BATCH_BYTES || cur.length >= BATCH_FILES)) {
+      tasks.push({ items: cur, size: curBytes, n: cur.length }); cur = []; curBytes = 0;
+    }
+    cur.push(f); curBytes += f.size;
+  }
+  if (cur.length) tasks.push({ items: cur, size: curBytes, n: cur.length });
+  const total = keep.reduce((a, f) => a + f.size, 0);
+  const loaded = new Array(tasks.length).fill(0);
+  let filesDone = 0, next = 0;
+  const report = () => onProgress(loaded.reduce((a, b) => a + b, 0), total, filesDone, keep.length);
+  async function worker() {
+    while (next < tasks.length) {
+      const i = next++, t = tasks[i];
+      const prog = (n) => { loaded[i] = Math.min(n, t.size); report(); };
+      if (t.big) await putFile(uid, t.big.webkitRelativePath || t.big.name, t.big, prog);
+      else await postBatch(uid, t.items, prog);
+      loaded[i] = t.size; filesDone += t.n; report();
+    }
+  }
+  report();
+  await Promise.all(Array.from({ length: Math.min(PARALLEL, tasks.length) }, worker));
+}
+
+function postBatch(uid, items, onProgress) {
+  const parts = [];
+  for (const f of items) {
+    parts.push(JSON.stringify({ p: f.webkitRelativePath || f.name, n: f.size }) + "\n", f);
+  }
+  const body = new Blob(parts, { type: "application/octet-stream" });
+  return sendXhr("POST", `/api/uploads/${encodeURIComponent(uid)}/batch`, body, (n) => onProgress(n * items.reduce((a, f) => a + f.size, 0) / (body.size || 1)));
+}
+
+function putFile(uid, rel, file, onProgress) {
+  return sendXhr("PUT", `/api/uploads/${encodeURIComponent(uid)}/file?path=${encodeURIComponent(rel)}`, file, onProgress);
+}
+
+function sendXhr(method, url, body, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, url);
+    xhr.setRequestHeader("X-CSRF", S.csrf);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded); };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      else { let m = "upload failed (" + xhr.status + ")"; try { m = JSON.parse(xhr.responseText).error || m; } catch (e) {} reject(new Error(m)); }
+    };
+    xhr.onerror = () => reject(new Error("connection lost during upload - if you use a proxy (e.g. Burp), try a normal browser"));
+    xhr.send(body);
+  });
+}
+
+async function loadScanList() {
+  const box = $("#scanList");
+  if (!box || !location.hash.startsWith("#/home")) return;
+  try {
+    const d = await api("GET", "/api/scans");
+    if (!d.scans.length) { box.innerHTML = "<span class='muted'>No scans yet. Upload something above.</span>"; return; }
+    const showOwner = d.role !== "developer";
+    box.innerHTML = `<table><thead><tr><th>Project</th>${showOwner ? "<th>By</th>" : ""}<th>Started</th><th>Status</th><th>Code problems</th><th></th></tr></thead><tbody>
+      ${d.scans.map(s => `<tr>
+        <td><b>${esc(s.name)}</b></td>
+        ${showOwner ? `<td>${esc(s.owner)}</td>` : ""}
+        <td>${esc(when(s.created))}</td>
+        <td>${statusBadge(s.status)} ${s.status === "RUNNING" ? "<span class='spin' style='border-color:#d97706;border-right-color:transparent'></span>" : ""}</td>
+        <td>${s.counts && s.counts.code != null ? s.counts.code : "-"}</td>
+        <td><a class="btn ghost" href="#/scan/${esc(s.id)}">Open</a></td></tr>`).join("")}
+      </tbody></table>`;
+  } catch (err) { box.innerHTML = `<span class='muted'>${esc(err.message)}</span>`; }
+}
+
+// ───────────────────────────── one scan ─────────────────────────────
+async function viewScan(id) {
+  let d;
+  try { d = await api("GET", "/api/scans/" + encodeURIComponent(id)); }
+  catch (err) { $("#app").innerHTML = `<div class="card"><h2>Scan</h2><div class="notice err">${esc(err.message)}</div><a class="btn ghost" href="#/home">Back</a></div>`; return; }
+  const sc = d.scan;
+  const running = sc.status === "QUEUED" || sc.status === "RUNNING";
+  const c = sc.counts || {};
+  const by = c.by_severity || {};
+  const RV = { FIXED: ["Fixed", "#059669"], NOT_FIXED: ["Not fixed", "#b91c1c"], UNKNOWN: ["Unknown id", "#6b7280"] };
+  const rv = d.revalidation;
+  const revalHtml = rv && rv.results ? `
+    <div class="card">
+      <h2 style="margin-top:0">Revalidation result</h2>
+      <p class="muted">${rv.results.filter(r => r.result === "FIXED").length} fixed, ${rv.results.filter(r => r.result === "NOT_FIXED").length} not fixed${rv.results.some(r => r.result === "UNKNOWN") ? ", " + rv.results.filter(r => r.result === "UNKNOWN").length + " unknown id(s)" : ""}.</p>
+      <div style="overflow:auto"><table><thead><tr><th>Finding ID</th><th>Result</th><th>Severity</th><th>Problem</th><th>Where</th></tr></thead><tbody>
+      ${rv.results.map(r => `<tr><td class="loc">${esc(r.id)}</td><td><b style="color:${(RV[r.result] || RV.UNKNOWN)[1]}">${(RV[r.result] || RV.UNKNOWN)[0]}</b></td>
+        <td>${r.severity ? sevBadge(r.severity) : ""}</td><td>${esc(r.title || "")}<div class="muted">${esc(r.how || "")}</div></td>
+        <td class="loc">${esc(r.file || "")}${r.file ? ":" + esc(r.now_line || r.line) : ""}</td></tr>`).join("")}
+      </tbody></table></div>
+    </div>` : (rv && rv.severities && rv.severities.length ? `<div class="card"><h2 style="margin:0">Revalidation</h2><p class="muted">Only ${rv.severities.map(x => x.toLowerCase()).join(", ")} findings were checked in this scan.</p></div>` : "");
+  const head = `
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <div><a href="#/home" class="muted">&larr; All scans</a><h1 style="margin:6px 0 2px">${esc(sc.name)}</h1>
+        <span class="muted">By ${esc(sc.owner)} &middot; started ${esc(when(sc.created))}</span></div>
+      <div>${statusBadge(sc.status)}</div>
+    </div>
+    <div id="notice" class="notice hide"></div>`;
+  if (running) {
+    $("#app").innerHTML = head + `
+      <div class="card">
+        <h2><span class="spin" style="border-color:#2563eb;border-right-color:transparent"></span>${sc.status === "QUEUED" ? "Waiting in the queue" : "Scanning now"}</h2>
+        <p class="muted">This page refreshes by itself. Large projects can take 10 minutes or more. You can close this page and come back later.</p>
+        <div class="bar"><div style="width:${sc.status === "QUEUED" ? 10 : 55}%"></div></div>
+      </div>
+      <div class="card"><h3>Live log</h3><pre>${esc(d.log_tail || "(starting...)")}</pre></div>`;
+    clearInterval(S.timer);
+    S.timer = setTimeout(() => route(), 4000);
+    return;
+  }
+  if (sc.status === "FAILED") {
+    $("#app").innerHTML = head + `
+      <div class="card"><h2>The scan did not finish</h2><div class="notice err">${esc(sc.error || "unknown error")}</div>
+      <p class="muted">Check the file, then start a new scan. If the same thing happens again, send the log to the security team.</p>
+      <h3>Log</h3><pre>${esc(d.log_tail || "")}</pre></div>`;
+    return;
+  }
+  const fi = d.findings, li = d.libraries;
+  const can = d.can_triage;
+  const dl = `/api/scans/${encodeURIComponent(id)}/report.html`;
+  const dlLib = `/api/scans/${encodeURIComponent(id)}/libraries.html`;
+  const libBtn = (cls) => li.length ? `<a class="btn ${cls}" href="${dlLib}">Download libraries report (HTML)</a>` : "";
+  const includedCount = fi.filter(f => f.include).length + li.filter(l => l.include).length;
+  const cardsHtml = `
+      <div class="cards">
+        ${SEVS.map(s => `<div class="stat"><b style="color:var(--${s})">${by[s] || 0}</b>${s.charAt(0) + s.slice(1).toLowerCase()}</div>`).join("")}
+        <div class="stat"><b>${li.filter(l => l.kind !== "outdated").length}</b>Vulnerable libraries</div>
+        <div class="stat"><b>${li.filter(l => l.kind === "outdated").length}</b>Outdated libraries</div>
+      </div>`;
+  if (!can) {
+    $("#app").innerHTML = head + revalHtml + `
+      <div class="card">
+        <h2>Scan result</h2>
+        ${cardsHtml}
+        <div class="row" style="margin-top:14px">
+          <a class="btn" href="${dl}" style="font-size:16px;padding:14px 22px">Download report (HTML)</a>
+          ${libBtn("ghost")}
+        </div>
+        <p class="muted">Full report with the code, the impact and how to fix each problem. It lists the problems the security team kept for this project.</p>
+      </div>`;
+    return;
+  }
+  const rm = d.report_meta || { title: "Code Security Report", project: sc.name, revalidation: false };
+  $("#app").innerHTML = head + revalHtml + `
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">Summary</h2>
+        <div class="row"><a class="btn" href="${dl}">Download report (HTML)</a>${libBtn("ghost")}</div>
+      </div>
+      ${cardsHtml}
+      <p class="muted">The downloaded report contains only the problems marked <b>In report</b> below, with the status you choose. Press <b>Save changes</b> before you download.</p>
+    </div>
+    <div class="card">
+      <h2 style="margin-top:0">Report settings</h2>
+      <div class="row" style="align-items:flex-end">
+        <div style="flex:2;min-width:220px"><label>Report heading</label><input type="text" id="rmTitle" maxlength="150" value="${esc(rm.title)}"></div>
+        <div style="flex:2;min-width:200px"><label>Project name</label><input type="text" id="rmProject" maxlength="150" value="${esc(rm.project)}"></div>
+        <label style="display:inline-flex;gap:6px;align-items:center;margin-bottom:10px"><input type="checkbox" id="rmReval" ${rm.revalidation ? "checked" : ""}> Revalidation</label>
+        <button id="bMeta" class="ghost">Save settings</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px">
+        <div class="tabs" style="border:0;margin:0"><button class="on" data-tab="code">Code problems (${fi.length})</button><button data-tab="libs">Libraries (${li.length})</button></div>
+        <div class="row"><span class="muted" id="dirtyInfo"></span><button id="bSave">Save changes</button></div>
+      </div>
+      <div class="row filters" style="gap:8px;margin:6px 0">
+        <input type="text" id="fQ" placeholder="Search problem, file, rule, library..." style="flex:2;min-width:200px">
+        <select id="fSev" style="flex:1;min-width:120px"><option value="">All severities</option>${SEVS.map(s => `<option value="${s}">${s.charAt(0) + s.slice(1).toLowerCase()}</option>`).join("")}</select>
+        <select id="fSt" style="flex:1;min-width:130px"><option value="">All statuses</option>${Object.entries(STATUSES).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+        <select id="fInc" style="flex:1;min-width:130px"><option value="">In report: all</option><option value="1">In report</option><option value="0">Left out</option></select>
+      </div>
+      <div class="row bulk" style="gap:8px;margin:6px 0 10px;align-items:center">
+        <span class="muted" id="shownInfo"></span>
+        <button class="ghost" data-bulk="inc1">Put all shown in report</button>
+        <button class="ghost" data-bulk="inc0">Leave all shown out</button>
+        <select id="bulkSt" style="width:auto"><option value="">Set status of all shown...</option>${Object.entries(STATUSES).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+        <button class="ghost" id="bReval" title="Upload the developer's new code and check only the problems shown here">Revalidate shown...</button>
+      </div>
+      <div id="tabBody"></div>
+    </div>`;
+  const tabs = { code: fi, libs: li };
+  let tab = "code";
+  const dirty = new Set();
+  const orig = {};
+  for (const k of ["code", "libs"]) tabs[k].forEach((r, i) => { orig[k + ":" + i] = r.include + "|" + r.status + "|" + r.note; });
+  const touch = (kind, i) => {
+    const r = tabs[kind][i], key = kind + ":" + i;
+    if (orig[key] === r.include + "|" + r.status + "|" + r.note) dirty.delete(key); else dirty.add(key);
+    $("#dirtyInfo").textContent = dirty.size ? `${dirty.size} unsaved change(s)` : "";
+  };
+  const hay = (r) => (tab === "code" ? [r.title, r.rule, r.cwe, r.file, r.description, r.engine] : [r.name, r.version, (r.manifests || []).join(" "), r.vulns.join(" ")]).join(" ").toLowerCase();
+  const shown = () => {
+    const q = $("#fQ").value.trim().toLowerCase(), sev = $("#fSev").value, st = $("#fSt").value, inc = $("#fInc").value;
+    return tabs[tab].map((r, i) => [r, i]).filter(([r]) =>
+      (!q || hay(r).includes(q)) && (!sev || (tab === "code" ? r.severity : r.worst) === sev) &&
+      (!st || r.status === st) && (inc === "" || String(r.include ? 1 : 0) === inc));
+  };
+  const stSelect = (cur) => `<select class="st">${Object.entries(STATUSES).map(([k, v]) => `<option value="${k}" ${k === cur ? "selected" : ""}>${v}</option>`).join("")}</select>`;
+  const drawTab = () => {
+    document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === tab));
+    const list = shown();
+    const inRep = tabs[tab].filter(r => r.include).length;
+    $("#shownInfo").textContent = `${list.length} shown of ${tabs[tab].length} (${inRep} in report)`;
+    if (!list.length) { $("#tabBody").innerHTML = "<p class='muted'>Nothing matches the filters.</p>"; return; }
+    if (tab === "code") {
+      $("#tabBody").innerHTML = `<div style="overflow:auto"><table><thead><tr><th><input type="checkbox" id="allInc" title="Tick / untick all shown"> In report</th><th>Severity</th><th>Problem</th><th>Where</th><th>Status</th><th>Note</th></tr></thead><tbody>
+        ${list.map(([f, i]) => `<tr data-i="${i}" data-kind="code">
+          <td><input type="checkbox" class="inc" ${f.include ? "checked" : ""}></td>
+          <td>${sevBadge(f.severity)}</td>
+          <td><b>${esc(f.title)}</b><div class="muted">${esc(f.rule)} ${f.cwe && f.cwe !== "Unknown" ? "&middot; " + esc(f.cwe) : ""}</div>
+            <div class="muted" style="max-width:420px">${esc(f.description)}</div></td>
+          <td class="loc">${esc(f.file)}:${esc(f.line)}</td>
+          <td>${stSelect(f.status)}</td>
+          <td><input type="text" class="note" value="${esc(f.note)}" maxlength="500"></td></tr>`).join("")}
+        </tbody></table></div>`;
+    } else {
+      $("#tabBody").innerHTML = `<div style="overflow:auto"><table><thead><tr><th><input type="checkbox" id="allInc" title="Tick / untick all shown"> In report</th><th>Library</th><th>Worst</th><th>Upgrade to</th><th>Security issues</th><th>Status</th><th>Note</th></tr></thead><tbody>
+        ${list.map(([l, i]) => `<tr data-i="${i}" data-kind="libs">
+          <td><input type="checkbox" class="inc" ${l.include ? "checked" : ""}></td>
+          <td><b>${esc(l.name)}</b> ${esc(l.version)}<div class="muted loc">${esc((l.manifests || []).join(", "))}</div></td>
+          <td>${sevBadge(l.worst)}</td>
+          <td>${esc(l.recommended || "no fixed version yet")}</td>
+          <td style="max-width:260px" class="muted">${l.kind === "outdated" ? "Outdated, no known CVE yet" : l.vulns.length + " known CVE(s): " + esc(l.vulns.slice(0, 8).join(", "))}</td>
+          <td>${stSelect(l.status)}</td>
+          <td><input type="text" class="note" value="${esc(l.note)}" maxlength="500"></td></tr>`).join("")}
+        </tbody></table></div>`;
+    }
+    $("#allInc").checked = list.every(([r]) => r.include);
+    $("#allInc").addEventListener("change", (e) => { list.forEach(([r, i]) => { r.include = e.target.checked ? 1 : 0; touch(tab, i); }); drawTab(); });
+    document.querySelectorAll("#tabBody tr[data-i]").forEach(tr => {
+      const i = +tr.dataset.i, r = tabs[tab][i];
+      tr.querySelector(".inc").addEventListener("change", (e) => { r.include = e.target.checked ? 1 : 0; touch(tab, i); });
+      tr.querySelector(".st").addEventListener("change", (e) => { r.status = e.target.value; touch(tab, i); });
+      tr.querySelector(".note").addEventListener("input", (e) => { r.note = e.target.value; touch(tab, i); });
+    });
+  };
+  document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click", () => { tab = b.dataset.tab; drawTab(); }));
+  ["#fQ"].forEach(s => $(s).addEventListener("input", drawTab));
+  ["#fSev", "#fSt", "#fInc"].forEach(s => $(s).addEventListener("change", drawTab));
+  document.querySelectorAll("[data-bulk]").forEach(b => b.addEventListener("click", () => {
+    const v = b.dataset.bulk === "inc1" ? 1 : 0;
+    shown().forEach(([r, i]) => { r.include = v; touch(tab, i); });
+    drawTab();
+  }));
+  $("#bReval").addEventListener("click", () => {
+    if (tab !== "code") { notice("info", "Revalidation by id works on code problems - switch to the Code problems tab."); return; }
+    const ids = [...new Set(shown().map(([r]) => String(r.fid).split("#")[0]).filter(x => /^FIND-/i.test(x)))];
+    if (!ids.length) { notice("err", "No code problems shown."); return; }
+    sessionStorage.setItem("reval", JSON.stringify({ ids, name: (rm.project || sc.name) }));
+    go("home");
+  });
+  $("#bulkSt").addEventListener("change", (e) => {
+    if (!e.target.value) return;
+    shown().forEach(([r, i]) => { r.status = e.target.value; if (e.target.value === "FALSE_POSITIVE") r.include = 0; touch(tab, i); });
+    e.target.value = ""; drawTab();
+  });
+  drawTab();
+  $("#bMeta").addEventListener("click", async () => {
+    try {
+      await api("PUT", `/api/scans/${encodeURIComponent(id)}/report-meta`,
+                { title: $("#rmTitle").value, project: $("#rmProject").value, revalidation: $("#rmReval").checked });
+      notice("ok", "Report settings saved. The next download uses them.");
+    } catch (err) { notice("err", err.message); }
+  });
+  $("#bSave").addEventListener("click", async () => {
+    const items = [...dirty].map(k => { const [kind, i] = k.split(":"); const r = tabs[kind][+i]; return { fid: r.fid, include: r.include ? 1 : 0, status: r.status, note: r.note }; });
+    if (!items.length) { notice("info", "Nothing changed."); return; }
+    try {
+      await api("PUT", `/api/scans/${encodeURIComponent(id)}/triage`, { items });
+      await viewScan(id);
+      notice("ok", `Saved ${items.length} change(s). The report now uses this selection.`);
+    } catch (err) { notice("err", err.message); }
+  });
+}
+
+// ───────────────────────────── reports (security + admin) ─────────────────────────────
+async function viewReports() {
+  const d = await api("GET", "/api/reports");
+  const t = d.totals;
+  const bs = t.by_severity || {};
+  $("#app").innerHTML = `
+    <h1>Reports</h1>
+    <div id="notice" class="notice hide"></div>
+    <div class="card">
+      <h2>Total security issues found (all scans)</h2>
+      <div class="cards">
+        <div class="stat"><b>${t.scans}</b>Scans</div>
+        <div class="stat"><b>${t.code_found}</b>Code problems found</div>
+        <div class="stat"><b>${t.cves_found}</b>Library CVE issues found</div>
+        <div class="stat"><b>${t.vulnerable_libraries}</b>Vulnerable libraries</div>
+        <div class="stat"><b>${t.outdated_libraries}</b>Outdated libraries</div>
+      </div>
+      <div class="cards">${SEVS.map(s => `<div class="stat"><b style="color:var(--${s})">${bs[s] || 0}</b>${s.charAt(0) + s.slice(1).toLowerCase()} (code)</div>`).join("")}</div>
+      <p class="muted">"In report" counts use only the problems the security team kept.</p>
+    </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">Code reports</h2>
+        <a class="btn" href="/api/reports/merged.html">Download all code reports merged (HTML)</a>
+      </div>
+      <p class="muted">One file with the kept code problems of every scan, grouped by project.</p>
+    </div>
+    <div class="card">
+      <h2>Every scan</h2>
+      <div style="overflow:auto"><table><thead><tr><th>Project</th><th>Date</th><th>By</th><th>Code problems (found / in report)</th><th>Vulnerable libs</th><th>CVE issues (found / in report)</th><th>Outdated libs</th><th>Saved reports</th></tr></thead><tbody>
+        ${d.scans.map(r => `<tr>
+          <td><a href="#/scan/${esc(r.id)}"><b>${esc(r.name)}</b></a></td>
+          <td>${esc(r.date)}</td>
+          <td>${esc(r.owner)}</td>
+          <td>${r.code_found} / ${r.code_in_report}</td>
+          <td>${r.vulnerable_libraries}</td>
+          <td>${r.cves_found} / ${r.cves_in_report}</td>
+          <td>${r.outdated_libraries}</td>
+          <td>${r.has_code_report ? `<a href="/api/scans/${esc(r.id)}/saved/code">Code (HTML)</a>` : "-"}
+              &nbsp; ${r.has_sca_report ? `<a href="/api/scans/${esc(r.id)}/saved/sca">Libraries (HTML)</a>` : "-"}</td></tr>`).join("") || "<tr><td colspan=8>No finished scans yet.</td></tr>"}
+      </tbody></table></div>
+    </div>`;
+}
+
+// ───────────────────────────── users (admin) ─────────────────────────────
+async function viewUsers() {
+  const d = await api("GET", "/api/users");
+  $("#app").innerHTML = `
+    <h1>Users</h1>
+    <div id="notice" class="notice hide"></div>
+    <div class="card">
+      <h2>Add a user</h2>
+      <div class="row">
+        <div style="flex:1;min-width:150px"><label>Username</label><input type="text" id="nu" placeholder="e.g. ali.dev"></div>
+        <div style="flex:1;min-width:150px"><label>Temporary password</label><input type="password" id="np"></div>
+        <div style="flex:1;min-width:150px"><label>Role</label><select id="nr"><option value="developer">Developer - uploads and scans</option><option value="security">Security team - decides the report</option><option value="admin">Admin - everything</option></select></div>
+        <div style="align-self:flex-end"><button id="bAdd">Add user</button></div>
+      </div>
+      <p class="muted">Password: at least 10 characters, with upper and lower case letters and a digit.</p>
+    </div>
+    <div class="card"><table><thead><tr><th>User</th><th>Role</th><th>Active</th><th>Created</th><th></th></tr></thead><tbody>
+      ${d.users.map(u => `<tr data-id="${u.id}" data-name="${esc(u.username)}">
+        <td><b>${esc(u.username)}</b></td>
+        <td><select class="ur">${["admin", "security", "developer"].map(r => `<option ${r === u.role ? "selected" : ""}>${r}</option>`).join("")}</select></td>
+        <td><label style="display:inline-flex;gap:6px;align-items:center;color:var(--ink)"><input type="checkbox" class="ua" ${u.active ? "checked" : ""}> active</label></td>
+        <td>${esc(when(u.created))}</td>
+        <td><button class="ghost bReset">Reset password</button></td></tr>`).join("")}
+    </tbody></table></div>`;
+  $("#bAdd").addEventListener("click", async () => {
+    try {
+      await api("POST", "/api/users", { username: $("#nu").value.trim(), password: $("#np").value, role: $("#nr").value });
+      notice("ok", "User added."); viewUsers();
+    } catch (err) { notice("err", err.message); }
+  });
+  document.querySelectorAll("tr[data-id]").forEach(tr => {
+    const uid = tr.dataset.id;
+    tr.querySelector(".ur").addEventListener("change", async e => {
+      try { await api("PATCH", `/api/users/${uid}`, { role: e.target.value }); notice("ok", "Role changed."); }
+      catch (err) { notice("err", err.message); viewUsers(); }
+    });
+    tr.querySelector(".ua").addEventListener("change", async e => {
+      try { await api("PATCH", `/api/users/${uid}`, { active: e.target.checked }); notice("ok", "Saved."); }
+      catch (err) { notice("err", err.message); viewUsers(); }
+    });
+    tr.querySelector(".bReset").addEventListener("click", async () => {
+      const pw = prompt(`New temporary password for ${tr.dataset.name} (10+ characters, upper, lower and a digit):`);
+      if (!pw) return;
+      try { await api("PATCH", `/api/users/${uid}`, { password: pw }); notice("ok", "Password changed. The user must log in again."); }
+      catch (err) { notice("err", err.message); }
+    });
+  });
+}
+
+// ───────────────────────────── activity ─────────────────────────────
+async function viewActivity() {
+  const d = await api("GET", "/api/audit");
+  $("#app").innerHTML = `<h1>Activity</h1><div class="card"><table><thead><tr><th>When</th><th>User</th><th>Action</th><th>Detail</th></tr></thead><tbody>
+    ${d.events.map(e => `<tr><td>${esc(when(e.at))}</td><td>${esc(e.username)}</td><td>${esc(e.action)}</td><td class="muted">${esc(e.detail || "")}</td></tr>`).join("")}
+    </tbody></table></div>`;
+}
+
+// ───────────────────────────── help ─────────────────────────────
+function viewHelp() {
+  $("#app").innerHTML = `
+    <h1>How to use the Source Code Review Tool</h1>
+    <div class="card">
+      <h2>What it does</h2>
+      <p>It checks a project for security problems: risky code, passwords written inside the code, and libraries with known security holes (CVEs).</p>
+      <h2>Steps</h2>
+      <ol style="line-height:1.8">
+        <li><b>Scan:</b> open <i>Scan</i>, give the project a name, choose the folder (or a .zip / .rar / .jar), press <i>Upload</i>, then <i>Start scan</i>.</li>
+        <li><b>Wait:</b> the page updates by itself when the scan is done.</li>
+        <li><b>Choose:</b> the security team unticks the problems that should not go in the report (false alarms, or problems already fixed).</li>
+        <li><b>Download:</b> press <i>Download report (HTML)</i>. The file is named with the project name and today's date. Send it to the developer.</li>
+        <li><b>Reports:</b> the <i>Reports</i> tab shows the total issues found, one merged code report, and the saved code and library reports of every scan.</li>
+      </ol>
+      <h2>Who can do what</h2>
+      <table><thead><tr><th>Role</th><th>Upload and scan</th><th>See own scans</th><th>See all scans</th><th>Choose what is in the report</th><th>Users and activity</th></tr></thead><tbody>
+        <tr><td>Developer</td><td>Yes</td><td>Yes</td><td>No</td><td>No</td><td>No</td></tr>
+        <tr><td>Security team</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Activity only</td></tr>
+        <tr><td>Admin</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td></tr></tbody></table>
+      <p class="muted">Scans can take several minutes. Files are removed from the server automatically after a set number of days.</p>
+    </div>`;
+}
+
+// ───────────────────────────── router ─────────────────────────────
+function stopTimer() { clearInterval(S.timer); clearTimeout(S.timer); S.timer = null; }
+
+async function route() {
+  if (!S.me) return;
+  stopTimer();
+  const h = (location.hash || "#/home").replace(/^#\//, "");
+  document.querySelectorAll("header nav a").forEach(a => a.classList.toggle("on", h.startsWith(a.dataset.r)));
+  try {
+    if (h.startsWith("scan/")) return await viewScan(h.slice(5));
+    if (h === "users") return await viewUsers();
+    if (h === "reports") return await viewReports();
+    if (h === "activity") return await viewActivity();
+    if (h === "help") return viewHelp();
+    return viewHome();
+  } catch (err) {
+    $("#app").innerHTML = `<div class="card"><div class="notice err">${esc(err.message)}</div></div>`;
+  }
+}
+
+async function start() {
+  $("#logout").addEventListener("click", async () => {
+    try { await api("POST", "/api/logout", {}); } catch (e) {}
+    S.me = null; S.csrf = ""; showLogin("You have logged out.");
+  });
+  window.addEventListener("hashchange", route);
+  try {
+    const d = await api("GET", "/api/me");
+    if (!d.user) return showLogin("");
+    S.me = d.user; S.csrf = d.csrf; setNav(S.me);
+    if (!location.hash) location.hash = "#/home";
+    route();
+  } catch (e) { showLogin(e.message); }
+}
+start();
+</script>
+</body>
+</html>

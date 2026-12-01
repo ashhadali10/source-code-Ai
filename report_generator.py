@@ -173,6 +173,10 @@ def _prepare_finding(f: Dict, project_path: str) -> Dict[str, Any]:
     sev = str(f.get("severity") or "MEDIUM").upper()
     if sev not in SEV_ORDER:
         sev = "MEDIUM"
+    scanner_sev = sev
+    ai_sev = str(f.get("ai_severity") or "").upper()
+    if str(f.get("ai_verdict") or "").upper() == "TRUE_POSITIVE" and ai_sev in SEV_ORDER:
+        sev = ai_sev                         # severity judged on THIS code wins over the rule's generic severity
     rule_id = str(f.get("rule_id") or "")
     found = _mask(_first(f, "description", "message") or str(f.get("title") or ""))
     title = _mask(str(f.get("title") or ""))
@@ -264,18 +268,21 @@ def _prepare_finding(f: Dict, project_path: str) -> Dict[str, Any]:
 
     return {
         "id": str(f.get("finding_id") or ""), "stable_id": str(f.get("stable_id") or f.get("finding_id") or ""),
-        "sev": sev, "name": name, "file": _display_path(f.get("relative_path") or f.get("absolute_path"), project_path),
+        "sev": sev, "scanner_sev": scanner_sev, "name": name,
+        "tools": [str(t) for t in (f.get("tools") or [f.get("tool")]) if t], "file": _display_path(f.get("relative_path") or f.get("absolute_path"), project_path),
         "line": line, "column": int(f.get("column") or 0) if str(f.get("column") or "0").isdigit() else 0,
         "lang": str(f.get("language") or ""), "tool": str(f.get("tool") or ""), "rule_id": rule_id,
         "scanner_conf": str(f.get("confidence") or ""),
         "cwe": cwe_items, "owasp": owasp_out, "cvss": cvss,
-        "found": found, "about": about, "about_src": about_src, "impact": impact, "impact_src": impact_src,
+        "controls": str(f.get("controls") or ""),
+        "found": ((str(f.get("revalidation_note")) + "\n\n") if f.get("revalidation_note") else "") + found, "about": about, "about_src": about_src, "impact": impact, "impact_src": impact_src,
         "fix": fix, "fix_src": fix_src, "snippet": snippet,
         "ai": {"verdict": verdict, "conf_pct": pct, "conf_label": conf_label, "reason": reason,
                "model": ai_model, "skipped": skipped,
                "evidence": _mask(_first(f, "ai_evidence"))[:1500], "status": str(f.get("ai_review_status") or ""),
                "skip_reason": reason or "The AI did not review this finding."},
         "verdict": verdict,
+        "status": str(f.get("report_status") or ""),
         "dups": {"count": int(dup_count) if str(dup_count).isdigit() else 1, "locations": locations},
         "refs": refs, "first_seen": str(f.get("first_seen") or ""), "scan_status": str(f.get("status") or ""),
     }
@@ -310,7 +317,7 @@ def _portal_record(p: Dict[str, Any]) -> Dict[str, Any]:
         "scanner_found": p["found"], "about": p["about"], "ai_evidence": "" if ai["skipped"] else ai["evidence"],
         "ai_review_status": ai["status"], "scanner_confidence_label": p["scanner_conf"],
         "references": [r["url"] for r in p["refs"]], "duplicates": p["dups"]["locations"],
-        "first_seen": p["first_seen"] or None,
+        "first_seen": p["first_seen"] or None, "status": p.get("status") or "",
     }
 
 
@@ -334,11 +341,10 @@ class ReportGenerator:
             json.dump(portal, f, indent=2, ensure_ascii=False, default=str)
 
         with open(base_path / "findings.csv", 'w', encoding='utf-8', newline="") as f:
-            f.write("Finding ID,Severity,Verdict,Confidence,File,Line,Rule,Message,Vulnerability,CWE,CVSS\n")
+            f.write("Finding ID,Severity,Status,File,Line,Rule,Message,Vulnerability,CWE,CVSS\n")
             for p in prepared:
                 msg = (p["found"] or p["about"]).replace('"', '""').replace('\n', ' ')
-                cells = [p["id"], p["sev"], p["verdict"], p["ai"]["conf_label"] or (
-                    "%d%%" % int(p["ai"]["conf_pct"] + 0.5) if p["ai"]["conf_pct"] is not None else "N/A"),
+                cells = [p["id"], p["sev"], "False Positive" if p["verdict"] == "FALSE_POSITIVE" else "Not Fixed",
                     p["file"], p["line"], p["rule_id"], msg, p["name"],
                     "; ".join(c["label"] for c in p["cwe"]), p["cvss"]["score"] if p["cvss"] else ""]
                 out = []
@@ -369,7 +375,8 @@ class ReportGenerator:
         ai_mode = scan_data.get("ai_mode", {}) or {}
         project_path = str(scan_info.get("project_path") or "")
 
-        include_sev = {str(s).upper() for s in smart.get("report_include_severities", ["CRITICAL", "HIGH", "MEDIUM"])}
+        include_sev = {str(s).upper() for s in smart.get("report_include_severities", ["CRITICAL", "HIGH", "MEDIUM"])} | \
+                      {str(s).upper() for s in smart.get("dockerfile_include_severities") or []}   # already filtered per lane
         findings = [f for f in (scan_data.get("findings", []) or []) if str(f.get("severity", "")).upper() in include_sev]
         model = str(scan_info.get("model_name") or "")
         prepared = []
@@ -381,7 +388,7 @@ class ReportGenerator:
         prepared.sort(key=lambda p: (SEV_ORDER.index(p["sev"]), -(p["cvss"]["score"] if p["cvss"] else 0), p["file"], p["line"]))
 
         not_reviewed = sum(1 for p in prepared if p["ai"]["skipped"])
-        reviewer_on = bool(ai_mode.get("finding_reviewer") or ai_mode.get("vulnerability_finder"))
+        reviewer_on = bool(ai_mode.get("finding_reviewer"))
         meta = {
             "project": Path(project_path).name if project_path else "", "project_path": project_path,
             "scan_id": str(scan_info.get("scan_id") or ""), "scan_time": str(scan_info.get("started_at") or ""),
@@ -391,6 +398,21 @@ class ReportGenerator:
             "delta": scan_data.get("delta") or {},
             "sca_link": str(scan_info.get("sca_report_link") or scan_data.get("sca_report_link") or ""),
         }
+        rv = scan_data.get("revalidation") or {}
+        if rv.get("results"):
+            res = rv["results"]
+            meta["revalidation"] = True
+            meta["note"] = (f"Revalidation of {len(res)} finding id(s): "
+                            f"{sum(1 for r in res if r['result'] == 'FIXED')} fixed, "
+                            f"{sum(1 for r in res if r['result'] == 'NOT_FIXED')} not fixed"
+                            + (f", {sum(1 for r in res if r['result'] == 'UNKNOWN')} unknown id(s)"
+                               if any(r['result'] == 'UNKNOWN' for r in res) else ""))
+            meta["sca_link"] = ""
+            meta["delta"] = {}                       # project history totals do not belong in a revalidation report
+        elif rv.get("severities"):
+            meta["revalidation"] = True
+            meta["note"] = "Revalidation: only " + ", ".join(s.title() for s in rv["severities"]) + " findings checked"
+            meta["delta"] = {}
         return meta, prepared
 
     @staticmethod
@@ -407,7 +429,20 @@ class ReportGenerator:
     # ------------------------------------------------------------------ HTML
     @staticmethod
     def _render_html(meta: Dict, prepared: List[Dict]) -> str:
-        data = json.dumps({"meta": meta, "findings": prepared}, ensure_ascii=False, default=str)
+        # The HTML report shows a status (Not Fixed / Fixed / False Positive / Accepted Risk), not AI verdicts or
+        # confidence: only the reviewer's explanation (when there is one) goes into the page.
+        html_findings = []
+        for p in prepared:
+            q = dict(p)
+            ai = p.get("ai") or {}
+            q["verdict"] = "FALSE_POSITIVE" if p.get("verdict") == "FALSE_POSITIVE" else "OPEN"
+            real_review = not ai.get("skipped") and ai.get("reason") and ai.get("model") and \
+                not re.match(r"(?i)\s*(ai\b|not reviewed|reviewer disabled|skipped)", str(ai.get("reason")))
+            q["ai"] = ({"reason": ai.get("reason", ""), "evidence": ai.get("evidence", ""), "skipped": False}
+                       if real_review else {"skipped": True})
+            q.pop("scanner_conf", None)
+            html_findings.append(q)
+        data = json.dumps({"meta": meta, "findings": html_findings}, ensure_ascii=False, default=str)
         # keep the JSON safe inside <script>: no closing tags / comment openers / JS line separators
         data = (data.replace("</", "<\\/").replace("<!--", "<\\!--")
                 .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
@@ -502,7 +537,6 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
 .vid{font-family:ui-monospace,monospace;font-size:.72rem;color:var(--muted)}
 .verdict-select{width:100%;padding:5px 6px;border-radius:7px;border:1px solid #d1d5db;font-size:.78rem;background:#fff}
 .verdict-select:disabled{background:#f9fafb;color:#374151;opacity:1}
-.v-TRUE_POSITIVE{border-left:4px solid #dc2626}.v-FALSE_POSITIVE{border-left:4px solid #059669}.v-NEEDS_REVIEW{border-left:4px solid #d97706}.v-NOT_REVIEWED{border-left:4px solid #9ca3af}
 .mini{height:6px;background:#eef0f4;border-radius:5px;overflow:hidden;margin-top:4px}
 .mini>i{display:block;height:100%;background:var(--ok)}
 .small{font-size:.78rem;color:var(--muted)}
@@ -574,6 +608,18 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
 .modal-actions button{padding:9px 18px;border-radius:8px;border:1px solid #d1d5db;cursor:pointer;font-size:.9rem;background:#fff}
 .modal-actions .save{background:#059669;color:#fff;border-color:#059669}
 
+.editable{outline:none;border-bottom:1px dashed transparent;cursor:text}
+.editable:hover,.editable:focus{border-bottom-color:#9ca3af;background:#f9fafb}
+.reval-tag{display:none;font-size:.55em;vertical-align:middle;background:#fef3c7;color:#92400e;border:1px solid #fcd34d;border-radius:8px;padding:3px 10px;margin-left:6px;letter-spacing:.04em;text-transform:uppercase}
+.reval-tag.on{display:inline-block}
+.bulkbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:8px 12px;margin:-4px 0 10px}
+.bulkbar label{display:inline-flex;gap:6px;align-items:center;font-weight:600;font-size:.85rem}
+.btn-sm.danger{border-color:#fecaca;color:#b91c1c}
+.c-chk{width:34px;text-align:center}
+.st-OPEN{border-left:4px solid #dc2626}.st-FIXED{border-left:4px solid #059669}.st-FALSE_POSITIVE{border-left:4px solid #6b7280}.st-ACCEPTED_RISK{border-left:4px solid #d97706}
+tr.frow.is-FIXED .vname{text-decoration:line-through;color:#059669}
+tr.frow.is-FALSE_POSITIVE{opacity:.6}
+tr.frow.sel{background:#eff6ff}
 @media print{
   body{background:#fff;padding:0;font-size:10pt}
   .toolbar,.no-print,.c-act,#drawer,#drawer-backdrop,.charts,.stats-grid,.banner,.hint{display:none!important}
@@ -585,6 +631,8 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
   .print-only p{margin:0;white-space:pre-wrap}
   .print-only pre{background:#f3f4f6;color:#111;padding:6px;border-radius:4px;white-space:pre-wrap;font-size:8pt;margin:2px 0}
   .verdict-select{border:0;background:transparent;font-weight:700;appearance:none}
+  .editable{border:0!important;background:none!important}
+  .bulkbar,.c-chk{display:none!important}
   .badge,.cvss{-webkit-print-color-adjust:exact;print-color-adjust:exact}
   th{position:static;background:#ddd!important}
 }
@@ -592,7 +640,7 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
 </head>
 <body>
 <div class="container">
-  <h1>&#128737;&#65039; Code Security Report</h1>
+  <h1>&#128737;&#65039; <span id="rep-title" class="editable" contenteditable="true" spellcheck="false" title="Click to change the heading">Code Security Report</span> <span id="rep-reval" class="reval-tag">Revalidation</span></h1>
   <div class="meta" id="meta"></div>
   <div class="banner" id="ai-banner"></div>
 
@@ -614,40 +662,50 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
       <option value="LOW">Low only</option>
       <option value="INFO">Info only</option>
     </select>
-    <select id="filter-verdict">
-      <option value="">All verdicts</option>
-      <option value="TRUE_POSITIVE">True Positives</option>
-      <option value="FALSE_POSITIVE">False Positives</option>
-      <option value="NEEDS_REVIEW">Needs Review</option>
-      <option value="NOT_REVIEWED">Not reviewed by AI</option>
+    <select id="filter-status">
+      <option value="!FALSE_POSITIVE" selected>All except false positives</option>
+      <option value="">All statuses</option>
+      <option value="OPEN">Not Fixed</option>
+      <option value="FIXED">Fixed</option>
+      <option value="FALSE_POSITIVE">False Positive</option>
+      <option value="ACCEPTED_RISK">Accepted Risk</option>
     </select>
+    <select id="filter-type" title="Vulnerability type"><option value="">All types</option></select>
     <input type="text" id="search-box" placeholder="&#128269; Search name, file, CWE, rule...">
     <select id="sort-by" title="Sort">
       <option value="sev">Sort: Severity</option>
       <option value="cvss">Sort: CVSS</option>
       <option value="file">Sort: File</option>
-      <option value="ai">Sort: AI confidence</option>
     </select>
-    <label><input type="checkbox" id="show-hidden"> Show hidden</label>
     <span class="sp"></span>
-    <button class="warning" id="btn-add-manual">&#10133; Add Manual Finding</button>
-    <button class="primary" id="btn-edit-toggle">&#9999;&#65039; Edit Mode: OFF</button>
+    <button class="warning" id="btn-add-manual">&#10133; Add Finding</button>
+    <button id="btn-reval" title="Show / hide the word Revalidation next to the heading">Revalidation: OFF</button>
     <button class="success" id="btn-pdf">&#128229; PDF</button>
     <button class="primary" id="btn-csv">&#128202; CSV</button>
-    <button class="primary" id="btn-portal" title="Download JSON to upload in the AppSec Dashboard (hidden findings removed, your verdicts applied)">&#128190; Dashboard JSON</button>
-    <button id="btn-json" title="Only your edits (verdicts, hidden, manual findings)">&#128221; Edits JSON</button>
-    <button class="danger" id="btn-reset">&#128260; Reset</button>
+    <button class="success" id="btn-save" title="Download this report as a new HTML file with your changes (status, removed findings, heading, project name). Send that file to the developer.">&#128190; Save report (with my edits)</button>
+    <button class="danger" id="btn-reset" title="Undo every change made in this report">&#128260; Undo all changes</button>
   </div>
-  <div class="hint no-print">Click any row to open the full details: code, description, impact, fix, AI analysis and references. Use &larr; &rarr; to move between findings, Esc to close.</div>
+  <div class="bulkbar no-print">
+    <label><input type="checkbox" id="sel-all"> Select all shown</label>
+    <span id="sel-count" class="small">0 selected</span>
+    <span class="small">Mark selected as:</span>
+    <button class="btn-sm" data-bulk="OPEN">Not Fixed</button>
+    <button class="btn-sm" data-bulk="FIXED">Fixed</button>
+    <button class="btn-sm" data-bulk="FALSE_POSITIVE">False Positive</button>
+    <button class="btn-sm" data-bulk="ACCEPTED_RISK">Accepted Risk</button>
+    <button class="btn-sm danger" data-bulk="REMOVE">&#128465; Remove from report</button>
+    <span id="removed-info" class="small"></span>
+  </div>
+  <div class="hint no-print">Click any row to open the full details: code, description, impact and fix. Use the filters, tick the rows (or <b>Select all shown</b>) and mark them in one go. The heading and the project name can be edited by clicking on them. <b>Save report</b> writes a new HTML file with your changes.</div>
 
   <div class="tbl-wrap">
     <table>
       <thead><tr>
+        <th class="c-chk no-print"></th>
         <th class="c-num">#</th>
         <th class="c-sev">Severity</th>
         <th>Vulnerability / Location</th>
-        <th class="c-verdict">Verdict</th>
-        <th class="c-ai">AI confidence</th>
+        <th class="c-verdict">Status</th>
         <th class="c-cvss">CVSS</th>
         <th class="c-act no-print">Actions</th>
       </tr></thead>
@@ -677,8 +735,8 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
     <div class="row3">
       <div><label>Severity *</label>
         <select id="m-severity"><option value="CRITICAL">CRITICAL</option><option value="HIGH" selected>HIGH</option><option value="MEDIUM">MEDIUM</option><option value="LOW">LOW</option></select></div>
-      <div><label>Verdict</label>
-        <select id="m-verdict"><option value="TRUE_POSITIVE" selected>TRUE_POSITIVE</option><option value="FALSE_POSITIVE">FALSE_POSITIVE</option><option value="NEEDS_REVIEW">NEEDS_REVIEW</option></select></div>
+      <div><label>Status</label>
+        <select id="m-verdict"><option value="OPEN" selected>Not Fixed</option><option value="FIXED">Fixed</option><option value="FALSE_POSITIVE">False Positive</option><option value="ACCEPTED_RISK">Accepted Risk</option></select></div>
       <div><label>CWE (optional)</label><input type="text" id="m-cwe" placeholder="CWE-89"></div>
     </div>
     <label>Vulnerability Name *</label>
@@ -714,19 +772,30 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
   var META = REPORT.meta || {};
   var SERVER = REPORT.findings || [];
 
-  // ---- persisted user state (same keys as before, so old edits keep working) ----
-  var VERDICT_KEY = 'scanner_verdicts_v1', DELETED_KEY = 'scanner_deleted_v1', MANUAL_KEY = 'scanner_manual_findings_v1';
+  // ---- persisted user state: per report (scan id), so two reports opened in one browser never mix ----
+  var KEY = 'scanrep_' + (META.scan_id || 'report') + '_' + (REPORT.edited_at || 'orig') + '_';   // each saved copy has its own state
+  var STATUS_KEY = KEY + 'status', DELETED_KEY = KEY + 'removed', MANUAL_KEY = KEY + 'manual', HEAD_KEY = KEY + 'head';
   function load(k, d) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } }
   function save(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
-  var userVerdicts = load(VERDICT_KEY, {});
+  // A report saved with "Save report" carries its edits inside the file (REPORT.edits): they are the starting
+  // point, so the developer sees exactly what was saved, on any computer. Changes made after opening it are
+  // kept in this browser until the next "Save report".
+  var EDITS = REPORT.edits || {};
+  function legacyStatus(v) { var o = {}; Object.keys(v || {}).forEach(function (k) { if (v[k] === 'FALSE_POSITIVE') o[k] = 'FALSE_POSITIVE'; }); return o; }
+  var userStatus = load(STATUS_KEY, null) || EDITS.status || legacyStatus(EDITS.verdicts);
   var deletedIds = new Set(load(DELETED_KEY, []));
-  var manualFindings = load(MANUAL_KEY, []);
-  var editMode = false, showHidden = false, openId = null, shownIds = [];
+  var manualFindings = load(MANUAL_KEY, null) || EDITS.manual || [];
+  var HEAD = load(HEAD_KEY, null) || {
+    title: EDITS.title || META.title || 'Code Security Report',
+    project: EDITS.project || META.project || '',
+    revalidation: !!(EDITS.revalidation != null ? EDITS.revalidation : META.revalidation)
+  };
+  var selected = new Set(), openId = null, shownIds = [];
 
   var SEV_ORDER = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO'];
   var SEV_COLOR = {CRITICAL: '#b91c1c', HIGH: '#ea580c', MEDIUM: '#ca8a04', LOW: '#2563eb', INFO: '#6b7280'};
-  var VERDICTS = ['TRUE_POSITIVE', 'FALSE_POSITIVE', 'NEEDS_REVIEW', 'NOT_REVIEWED'];
-  var VERDICT_LABEL = {TRUE_POSITIVE: 'TRUE_POSITIVE', FALSE_POSITIVE: 'FALSE_POSITIVE', NEEDS_REVIEW: 'NEEDS_REVIEW', NOT_REVIEWED: 'NOT_REVIEWED'};
+  var STATUSES = ['OPEN', 'FIXED', 'FALSE_POSITIVE', 'ACCEPTED_RISK'];
+  var STATUS_LABEL = {OPEN: 'Not Fixed', FIXED: 'Fixed', FALSE_POSITIVE: 'False Positive', ACCEPTED_RISK: 'Accepted Risk'};
 
   function $(id) { return document.getElementById(id); }
   function esc(s) {
@@ -767,23 +836,29 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
       found: '', about: m.description || '', about_src: 'manual', impact: m.impact || '', impact_src: 'manual',
       fix: m.remediation || '', fix_src: 'manual',
       snippet: {lines: sn.lines, plain: sn.plain, start: sn.lines.length && sn.lines[0].n || 0, hit: line, numbered: sn.lines.some(function (l) { return l.n != null; })},
-      ai: {verdict: 'NOT_REVIEWED', conf_pct: null, conf_label: '', reason: '', model: '', skipped: true, skip_reason: 'Added manually'},
-      verdict: m.verdict, dups: {count: 1, locations: []}, refs: [], first_seen: m.created_at || '', scan_status: 'MANUAL'
+      ai: {skipped: true},
+      status: STATUSES.indexOf(m.verdict) >= 0 ? m.verdict : 'OPEN', dups: {count: 1, locations: []}, refs: [],
+      first_seen: m.created_at || '', scan_status: 'MANUAL'
     };
   }
 
   function allFindings() { return SERVER.concat(manualFindings.map(manualToP)); }
-  function effVerdict(p) { return userVerdicts[p.id] || p.verdict || 'NOT_REVIEWED'; }
-  function isHidden(p) { return deletedIds.has(p.id); }
+  function effStatus(p) {
+    var s = userStatus[p.id] || p.status;
+    if (STATUSES.indexOf(s) >= 0) return s;
+    return p.verdict === 'FALSE_POSITIVE' ? 'FALSE_POSITIVE' : 'OPEN';
+  }
+  function isRemoved(p) { return deletedIds.has(p.id); }
 
   // ---- filtering / sorting ----
   function currentList() {
-    var sev = $('filter-sev').value, ver = $('filter-verdict').value, q = $('search-box').value.toLowerCase().trim();
-    var sortBy = $('sort-by').value;
+    var sev = $('filter-sev').value, st = $('filter-status').value, ty = $('filter-type').value;
+    var q = $('search-box').value.toLowerCase().trim(), sortBy = $('sort-by').value;
     var list = allFindings().filter(function (p) {
-      if (isHidden(p) && !showHidden) return false;
+      if (isRemoved(p)) return false;
       if (sev && p.sev !== sev) return false;
-      if (ver && effVerdict(p) !== ver) return false;
+      if (st && (st.charAt(0) === '!' ? effStatus(p) === st.slice(1) : effStatus(p) !== st)) return false;
+      if (ty && p.name !== ty) return false;
       if (q) {
         var hay = [p.name, p.file, p.rule_id, p.id, p.tool, p.found, p.cwe.map(function (c) { return c.label; }).join(' ')].join(' ').toLowerCase();
         if (hay.indexOf(q) < 0) return false;
@@ -793,24 +868,16 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
     list.sort(function (a, b) {
       if (sortBy === 'cvss') return ((b.cvss && b.cvss.score) || 0) - ((a.cvss && a.cvss.score) || 0) || sevRank(a.sev) - sevRank(b.sev);
       if (sortBy === 'file') return String(a.file).localeCompare(String(b.file)) || (a.line - b.line);
-      if (sortBy === 'ai') return ((b.ai.conf_pct || -1) - (a.ai.conf_pct || -1)) || sevRank(a.sev) - sevRank(b.sev);
       return sevRank(a.sev) - sevRank(b.sev) || (((b.cvss && b.cvss.score) || 0) - ((a.cvss && a.cvss.score) || 0)) || String(a.file).localeCompare(String(b.file)) || (a.line - b.line);
     });
     return list;
   }
 
   // ---- table ----
-  function verdictSelect(p) {
-    var cur = effVerdict(p);
-    var o = VERDICTS.map(function (v) { return '<option value="' + v + '"' + (v === cur ? ' selected' : '') + '>' + esc(VERDICT_LABEL[v]) + '</option>'; }).join('');
-    return '<select class="verdict-select v-' + esc(cur) + '" data-fid="' + esc(p.id) + '"' + (editMode ? '' : ' disabled') + '>' + o + '</select>';
-  }
-  function aiCell(p) {
-    var a = p.ai || {};
-    if (a.skipped || (a.conf_pct == null && !a.conf_label)) return '<span class="small">' + (a.skipped ? 'not reviewed' : '&ndash;') + '</span>';
-    var pct = a.conf_pct == null ? 0 : a.conf_pct;
-    var txt = a.conf_pct != null ? Math.round(pct) + '%' : esc(a.conf_label);
-    return '<div><b>' + txt + '</b></div><div class="mini"><i style="width:' + pct + '%"></i></div>';
+  function statusSelect(p) {
+    var cur = effStatus(p);
+    var o = STATUSES.map(function (v) { return '<option value="' + v + '"' + (v === cur ? ' selected' : '') + '>' + esc(STATUS_LABEL[v]) + '</option>'; }).join('');
+    return '<select class="verdict-select st-' + esc(cur) + '" data-fid="' + esc(p.id) + '">' + o + '</select>';
   }
   function cvssChip(p) {
     if (!p.cvss) return '<span class="small">&ndash;</span>';
@@ -835,18 +902,18 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
     var loc = p.file ? esc(p.file) + (p.line ? ' : <span class="ln">' + p.line + '</span>' : '') : '&ndash;';
     var meta = cweChips(p);
     if (p.manual) meta += '<span class="chip man">manual</span>';
-    if (p.dups && p.dups.count > 1) meta += '<span class="chip warn" title="Same issue found in several places">&#9888; ' + p.dups.count + ' locations</span>';
-    if (isHidden(p)) meta += '<span class="chip">hidden</span>';
-    return '<tr class="frow' + (isHidden(p) ? ' is-hidden-item' : '') + '" data-fid="' + esc(p.id) + '">' +
+    if (p.dups && p.dups.count > 1) meta += '<span class="chip warn" title="Same rule, same file: click Details to see every line">&#9888; ' + p.dups.count + ' in this file</span>';
+    var st = effStatus(p), on = selected.has(p.id);
+    return '<tr class="frow is-' + esc(st) + (on ? ' sel' : '') + '" data-fid="' + esc(p.id) + '">' +
+      '<td class="c-chk no-print"><input type="checkbox" class="rowchk" data-fid="' + esc(p.id) + '"' + (on ? ' checked' : '') + ' title="Select"></td>' +
       '<td class="c-num">' + idx + '</td>' +
       '<td class="c-sev"><span class="badge sev-' + esc(p.sev) + '">' + esc(p.sev) + '</span></td>' +
       '<td><div class="vname">' + esc(p.name) + '</div><div class="vloc">' + loc + '</div>' +
         '<div class="vmeta">' + meta + '<span class="vid">' + esc(p.id) + ' &middot; ' + esc(p.rule_id) + '</span></div>' + printBlock(p) + '</td>' +
-      '<td class="c-verdict">' + verdictSelect(p) + '</td>' +
-      '<td class="c-ai">' + aiCell(p) + '</td>' +
+      '<td class="c-verdict">' + statusSelect(p) + '</td>' +
       '<td class="c-cvss">' + cvssChip(p) + '</td>' +
       '<td class="c-act no-print"><button class="btn-sm btn-view" data-act="view" data-fid="' + esc(p.id) + '">Details</button> ' +
-        '<button class="btn-sm" data-act="hide" data-fid="' + esc(p.id) + '" title="' + (isHidden(p) ? 'Restore' : 'Hide from report') + '">' + (isHidden(p) ? '&#8617;' : '&#128465;') + '</button></td></tr>';
+        '<button class="btn-sm" data-act="remove" data-fid="' + esc(p.id) + '" title="Remove from report">&#128465;</button></td></tr>';
   }
 
   // ---- stats + charts ----
@@ -854,26 +921,37 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
     return '<div class="stat-card" data-fk="' + (filterKey || '') + '" data-fv="' + (filterVal || '') + '"><h3 id="' + id + '"' + (color ? ' style="color:' + color + '"' : '') + '>' + val + '</h3><p>' + label + '</p></div>';
   }
   function renderStats(list) {
-    var all = allFindings(), vis = all.filter(function (p) { return !isHidden(p); });
-    function cnt(s) { return vis.filter(function (p) { return p.sev === s; }).length; }
-    function cv(v) { return vis.filter(function (p) { return effVerdict(p) === v; }).length; }
+    var vis = allFindings().filter(function (p) { return !isRemoved(p); });
+    function cnt(s) { return vis.filter(function (p) { return p.sev === s && effStatus(p) !== 'FALSE_POSITIVE'; }).length; }
+    function cs(v) { return vis.filter(function (p) { return effStatus(p) === v; }).length; }
     $('stats').innerHTML =
       statCard('stat-shown', list.length, 'Shown', '', '', '') +
       statCard('stat-crit', cnt('CRITICAL'), 'Critical', SEV_COLOR.CRITICAL, 'sev', 'CRITICAL') +
       statCard('stat-high', cnt('HIGH'), 'High', SEV_COLOR.HIGH, 'sev', 'HIGH') +
       statCard('stat-med', cnt('MEDIUM'), 'Medium', SEV_COLOR.MEDIUM, 'sev', 'MEDIUM') +
       statCard('stat-low', cnt('LOW'), 'Low', SEV_COLOR.LOW, 'sev', 'LOW') +
-      statCard('stat-tp', cv('TRUE_POSITIVE'), 'True Positives', '#b91c1c', 'verdict', 'TRUE_POSITIVE') +
-      statCard('stat-fp', cv('FALSE_POSITIVE'), 'False Positives', '#059669', 'verdict', 'FALSE_POSITIVE') +
-      statCard('stat-nr', cv('NEEDS_REVIEW'), 'Needs Review', '#d97706', 'verdict', 'NEEDS_REVIEW') +
-      statCard('stat-skip', cv('NOT_REVIEWED'), 'AI Not Reviewed', '#6b7280', 'verdict', 'NOT_REVIEWED') +
-      statCard('stat-manual', manualFindings.length, 'Manual Adds', '#ea580c', '', '') +
-      statCard('stat-hidden', all.length - vis.length, 'Hidden', '#6b7280', '', '');
-    var s = $('filter-sev').value, v = $('filter-verdict').value;
+      statCard('stat-open', cs('OPEN'), 'Not Fixed', '#b91c1c', 'status', 'OPEN') +
+      statCard('stat-fixed', cs('FIXED'), 'Fixed', '#059669', 'status', 'FIXED') +
+      statCard('stat-fp', cs('FALSE_POSITIVE'), 'False Positive', '#6b7280', 'status', 'FALSE_POSITIVE') +
+      (cs('ACCEPTED_RISK') ? statCard('stat-ar', cs('ACCEPTED_RISK'), 'Accepted Risk', '#d97706', 'status', 'ACCEPTED_RISK') : '') +
+      (manualFindings.length ? statCard('stat-manual', manualFindings.length, 'Added by hand', '#ea580c', '', '') : '');
+    var s = $('filter-sev').value, v = $('filter-status').value;
     Array.prototype.forEach.call(document.querySelectorAll('.stat-card'), function (c) {
       var fk = c.getAttribute('data-fk'), fv = c.getAttribute('data-fv');
-      c.classList.toggle('active', (fk === 'sev' && s === fv) || (fk === 'verdict' && v === fv));
+      c.classList.toggle('active', (fk === 'sev' && s === fv) || (fk === 'status' && v === fv));
     });
+    var n = allFindings().length - vis.length;
+    $('removed-info').textContent = n ? n + ' removed from the report (Undo all changes brings them back)' : '';
+    $('sel-count').textContent = selected.size + ' selected';
+    $('sel-all').checked = list.length > 0 && list.every(function (p) { return selected.has(p.id); });
+  }
+  function fillTypes() {
+    var cur = $('filter-type').value, m = {};
+    allFindings().forEach(function (p) { if (!isRemoved(p)) m[p.name] = (m[p.name] || 0) + 1; });
+    var names = Object.keys(m).sort(function (a, b) { return m[b] - m[a] || a.localeCompare(b); });
+    $('filter-type').innerHTML = '<option value="">All types</option>' + names.map(function (n) {
+      return '<option value="' + esc(n) + '"' + (n === cur ? ' selected' : '') + '>' + esc(n) + ' (' + m[n] + ')</option>';
+    }).join('');
   }
   function renderDonut(vis) {
     var total = vis.length, svg = $('donut'), legend = $('legend');
@@ -906,13 +984,14 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
     return Object.keys(m).map(function (k) { return [k, m[k]]; }).sort(function (a, b) { return b[1] - a[1] || a[0].localeCompare(b[0]); }).slice(0, 6);
   }
   function renderCharts() {
-    var vis = allFindings().filter(function (p) { return !isHidden(p); });
+    var vis = allFindings().filter(function (p) { return !isRemoved(p) && effStatus(p) !== 'FALSE_POSITIVE'; });
     renderDonut(vis);
     renderBars($('chart-types'), topCounts(vis, function (p) { return p.name; }));
     renderBars($('chart-files'), topCounts(vis, function (p) { return p.file; }));
   }
 
   function render() {
+    fillTypes();
     var list = currentList();
     shownIds = list.map(function (p) { return p.id; });
     $('findings-body').innerHTML = list.length ? list.map(function (p, i) { return rowHtml(p, i + 1); }).join('') :
@@ -995,30 +1074,26 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
     var m = map[src]; return m ? '<span class="src ' + m[1] + '">' + m[0] + '</span>' : '';
   }
   function section(title, bodyHtml, src) { return '<div class="sec"><h4>' + title + ' ' + srcTag(src) + '</h4>' + bodyHtml + '</div>'; }
-  function aiHtml(p) {
+  function analysisHtml(p) {
+    // the reviewer's explanation only (when there is one); no verdict / confidence labels
     var a = p.ai || {};
-    var vcls = {TRUE_POSITIVE: 'background:#fee2e2;color:#991b1b', FALSE_POSITIVE: 'background:#d1fae5;color:#065f46', NEEDS_REVIEW: 'background:#fef3c7;color:#92400e', NOT_REVIEWED: 'background:#f3f4f6;color:#374151'};
-    var v = a.verdict || 'NOT_REVIEWED';
-    var h = '<div class="score-row"><span class="chip" style="' + (vcls[v] || vcls.NOT_REVIEWED) + '">' + esc(VERDICT_LABEL[v] || v) + '</span>';
-    if (a.conf_pct != null) h += '<span><span class="meter"><i style="width:' + a.conf_pct + '%"></i></span><b>' + Math.round(a.conf_pct) + '%</b> confidence</span>';
-    else if (a.conf_label) h += '<span><b>' + esc(a.conf_label) + '</b> confidence</span>';
-    if (a.model) h += '<span class="small">model: ' + esc(a.model) + '</span>';
-    h += '</div>';
-    if (a.skipped) h += '<div class="small" style="margin-top:8px">' + esc(a.skip_reason || 'The AI did not review this finding.') + '</div>';
-    else if (a.reason) h += '<div class="txt" style="margin-top:8px">' + esc(a.reason) + '</div>';
-    if (!a.skipped && a.evidence) h += '<div class="small" style="margin-top:10px"><b>Lines the AI quoted as evidence</b> (each one was checked against the real code)</div><pre class="pre-plain" style="background:#0f172a;color:#e2e8f0;border-radius:8px;margin:4px 0 0;font-size:.78rem">' + esc(a.evidence) + '</pre>';
-    if (a.status) h += '<div class="small" style="margin-top:8px">Review: ' + esc(a.status === 'CONFIRMED' ? 'two independent passes agreed' : a.status === 'DISAGREED' ? 'the two passes disagreed' : a.status.toLowerCase()) + '</div>';
+    if (a.skipped || !a.reason) return '';
+    var h = '<div class="txt">' + esc(a.reason) + '</div>';
+    if (a.evidence) h += '<div class="small" style="margin-top:10px"><b>Lines quoted as evidence</b></div><pre class="pre-plain" style="background:#0f172a;color:#e2e8f0;border-radius:8px;margin:4px 0 0;font-size:.78rem">' + esc(a.evidence) + '</pre>';
     return '<div class="box ai">' + h + '</div>';
   }
   function scoreHtml(p) {
     var h = '<div class="box">';
     if (p.cvss) {
       h += '<div class="score-row"><span class="score-big cv-' + esc(p.cvss.severity) + '">' + p.cvss.score.toFixed(1) + '</span><div><b>CVSS v3.1 &middot; ' + esc(p.cvss.severity) + '</b>' +
-           '<div class="small">' + (p.cvss.source === 'estimated' ? 'Estimated: typical worst-case score for this weakness class, not measured on your system. Your real score depends on your environment.' : 'Reported by the scanner / AI.') + '</div></div></div>' +
+           '<div class="small">' + (p.cvss.source === 'estimated' ? 'Estimated: typical worst-case score for this weakness class, not measured on your system. Your real score depends on your environment.' : 'Reported by the scanner.') + '</div></div></div>' +
            '<div class="vec" style="margin-top:8px">' + esc(p.cvss.vector) + ' &middot; <a href="' + esc(p.cvss.url) + '" target="_blank" rel="noopener noreferrer">open calculator</a></div>';
     } else h += '<div class="small">No CVSS score available for this finding.</div>';
     h += '<dl class="kv" style="margin-top:10px">';
-    h += '<dt>Scanner severity</dt><dd><span class="badge sev-' + esc(p.sev) + '">' + esc(p.sev) + '</span>' + (p.scanner_conf ? ' <span class="small">confidence ' + esc(p.scanner_conf) + '</span>' : '') + '</dd>';
+    var ssev = p.scanner_sev || p.sev;
+    h += '<dt>Scanner severity</dt><dd><span class="badge sev-' + esc(ssev) + '">' + esc(ssev) + '</span>' + (ssev !== p.sev ? ' <span class="small">&rarr; adjusted to ' + esc(p.sev) + '</span>' : '') + '</dd>';
+    if (p.tools && p.tools.length > 1) h += '<dt>Reported by</dt><dd>' + p.tools.map(function (t) { return '<span class="chip">' + esc(t) + '</span>'; }).join(' ') + ' <span class="small">(independent scanners agree)</span></dd>';
+    if (p.controls) h += '<dt>Controls</dt><dd class="small">' + esc(p.controls) + '</dd>';
     if (p.cwe.length) h += '<dt>CWE</dt><dd>' + p.cwe.map(function (c) { return '<a class="chip" href="' + esc(c.url) + '" target="_blank" rel="noopener noreferrer">' + esc(c.label) + ' &#8599;</a>' + (c.inferred ? ' <span class="small">(inferred from the rule name)</span>' : ''); }).join(' ') + '</dd>';
     if (p.owasp) h += '<dt>OWASP Top 10</dt><dd>' + (p.owasp.url ? '<a class="chip" href="' + esc(p.owasp.url) + '" target="_blank" rel="noopener noreferrer">' + esc(p.owasp.label) + ' &#8599;</a>' : esc(p.owasp.label)) + (p.owasp.inferred ? ' <span class="small">(mapped from CWE)</span>' : '') + '</dd>';
     (p.refs || []).filter(function (r) { return r.kind === 'cve'; }).forEach(function (r) { h += '<dt>CVE</dt><dd><a class="chip" href="' + esc(r.url) + '" target="_blank" rel="noopener noreferrer">' + esc(r.label) + ' &#8599;</a></dd>'; });
@@ -1034,7 +1109,8 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
     if (p.about) h += section('Description', '<div class="txt">' + esc(p.about) + '</div>', p.about_src);
     if (p.impact) h += section('Impact (risk)', '<div class="box risk"><div class="txt">' + esc(p.impact) + '</div></div>', p.impact_src);
     if (p.fix) h += section('Solution (how to fix)', '<div class="box fix"><div class="txt">' + esc(p.fix) + '</div></div>', p.fix_src);
-    h += section('AI analysis', aiHtml(p), '');
+    var an = analysisHtml(p);
+    if (an) h += section('Analysis', an, '');
     h += section('Risk score &amp; references', scoreHtml(p), '');
     if (p.dups && p.dups.count > 1 && p.dups.locations && p.dups.locations.length) {
       h += section('Also found in ' + p.dups.count + ' places', '<ul class="dup-list">' + p.dups.locations.map(function (l) { return '<li><code>' + esc(l.path) + '</code> : line ' + esc(l.line) + '</li>'; }).join('') + '</ul>', '');
@@ -1045,16 +1121,15 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
     var p = allFindings().filter(function (x) { return x.id === fid; })[0];
     if (!p) return;
     openId = fid;
-    $('dr-sev').innerHTML = '<span class="badge sev-' + esc(p.sev) + '">' + esc(p.sev) + '</span>' + (p.manual ? ' <span class="chip man">manual</span>' : '') + (isHidden(p) ? ' <span class="chip">hidden</span>' : '');
+    $('dr-sev').innerHTML = '<span class="badge sev-' + esc(p.sev) + '">' + esc(p.sev) + '</span>' + (p.manual ? ' <span class="chip man">manual</span>' : '');
     $('dr-title').textContent = p.name;
     $('dr-sub').textContent = p.id + (p.first_seen ? '  ·  first seen ' + String(p.first_seen).slice(0, 10) : '');
     $('dr-body').innerHTML = drawerHtml(p);
     $('dr-body').scrollTop = 0;
     var hit = $('dr-body').querySelector('.cl.hit');
     if (hit && hit.scrollIntoView) { var sc = $('dr-body').querySelector('.code-scroll'); if (sc) sc.scrollTop = Math.max(0, hit.offsetTop - 80); }
-    $('dr-foot').innerHTML = '<span class="small">Verdict:</span> ' + verdictSelect(p) +
-      '<button class="btn-sm" data-act="hide" data-fid="' + esc(p.id) + '">' + (isHidden(p) ? 'Restore' : 'Hide from report') + '</button>' +
-      (editMode ? '' : '<span class="small">Turn on <b>Edit Mode</b> to change the verdict.</span>');
+    $('dr-foot').innerHTML = '<span class="small">Status:</span> ' + statusSelect(p) +
+      '<button class="btn-sm danger" data-act="remove" data-fid="' + esc(p.id) + '">&#128465; Remove from report</button>';
     $('drawer').classList.add('show'); $('drawer-backdrop').classList.add('show');
     $('drawer').setAttribute('aria-hidden', 'false');
   }
@@ -1079,60 +1154,39 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
     setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
   }
   function cweString(p) { return p.cwe.map(function (c) { return c.label; }).join('; ') || 'Unknown'; }
-  function portalRecord(p) {
-    var desc = [p.found, p.about].filter(function (x) { return x; });
-    if (desc.length === 2 && desc[0] === desc[1]) desc = [desc[0]];
-    var snip = p.snippet || {lines: [], plain: ''};
-    var hitLine = snip.lines.filter(function (l) { return l.hit; })[0];
-    return {
-      finding_id: p.id, stable_id: p.stable_id, vulnerability_name: p.name, title: p.name, severity: p.sev,
-      file: p.file, line: p.line, column: p.column, language: p.lang, engine: p.tool, rule_id: p.rule_id,
-      cwe: cweString(p), owasp: p.owasp ? p.owasp.label : 'Unknown',
-      cvss_score: p.cvss ? p.cvss.score : null, cvss_severity: p.cvss ? p.cvss.severity : null,
-      cvss_vector: p.cvss ? p.cvss.vector : null, cvss_source: p.cvss ? p.cvss.source : null,
-      scanner_confidence: p.scanner_conf, description: desc.join('\n\n'), impact: p.impact, remediation: p.fix,
-      code_snippet: snip.plain, issue_line: p.line, issue_code: hitLine ? hitLine.t : '',
-      snippet_start_line: snip.start || null,
-      ai_verdict: (p.ai && p.ai.verdict) || 'NOT_REVIEWED',
-      ai_confidence: p.ai && p.ai.conf_pct != null ? Math.round(p.ai.conf_pct) / 100 : (p.ai && p.ai.conf_label) || null,
-      ai_reason: p.ai && !p.ai.skipped ? p.ai.reason : '', ai_model: (p.ai && p.ai.model) || '',
-      triage_verdict: effVerdict(p),
-      references: (p.refs || []).map(function (r) { return r.url; }),
-      duplicates: (p.dups && p.dups.locations) || [], first_seen: p.first_seen || null
-    };
-  }
-  function exportPortal() {
-    var list = allFindings().filter(function (p) { return !isHidden(p) && effVerdict(p) !== 'FALSE_POSITIVE'; });
-    var excluded = allFindings().length - list.length;
-    var data = {
-      schema: 'appsec-dashboard/1', project: META.project, project_path: META.project_path, scan_id: META.scan_id,
-      generated_at: META.generated_at, exported_at: new Date().toISOString(),
-      scanner: {models: META.model, files_scanned: META.files_scanned},
-      note: excluded + ' finding(s) left out (hidden or marked FALSE_POSITIVE in the report)',
-      findings: list.map(portalRecord)
-    };
-    download('dashboard_upload_' + (META.scan_id || 'report') + '.json', JSON.stringify(data, null, 2), 'application/json');
-  }
   function exportCsv() {
-    var rows = [['Finding ID', 'Severity', 'Verdict', 'Vulnerability', 'File', 'Line', 'Rule', 'CWE', 'CVSS', 'AI Confidence', 'Description']];
+    var rows = [['Finding ID', 'Severity', 'Status', 'Vulnerability', 'File', 'Line', 'Rule', 'CWE', 'CVSS', 'Description']];
     currentList().forEach(function (p) {
-      rows.push([p.id, p.sev, effVerdict(p), p.name, p.file, p.line, p.rule_id, cweString(p), p.cvss ? p.cvss.score : '',
-        p.ai && p.ai.conf_pct != null ? Math.round(p.ai.conf_pct) + '%' : (p.ai && p.ai.conf_label) || '', (p.found || p.about || '').replace(/\s+/g, ' ')]);
+      rows.push([p.id, p.sev, STATUS_LABEL[effStatus(p)], p.name, p.file, p.line, p.rule_id, cweString(p), p.cvss ? p.cvss.score : '',
+        (p.found || p.about || '').replace(/\s+/g, ' ')]);
     });
     var csv = rows.map(function (r) { return r.map(function (c) {
       var s = String(c == null ? '' : c);
       if (/^[=+\-@]/.test(s)) s = "'" + s;
       return '"' + s.replace(/"/g, '""') + '"';
     }).join(','); }).join('\n');
-    download('findings_edited.csv', csv, 'text/csv');
+    download(fileBase() + '.csv', csv, 'text/csv');
+  }
+  function fileBase() {
+    var M = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'], d = new Date();
+    var name = (HEAD.project || META.scan_id || 'report').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'report';
+    return name + (HEAD.revalidation ? '_Revalidation' : '') + '_' + ('0' + d.getDate()).slice(-2) + '-' + M[d.getMonth()] + '-' + d.getFullYear();
   }
 
-  // ---- events ----
+  // ---- changes ----
+  function setStatus(ids, st) {
+    ids.forEach(function (id) { userStatus[id] = st; });
+    save(STATUS_KEY, userStatus);
+  }
+  function removeIds(ids) {
+    ids.forEach(function (id) { deletedIds.add(id); selected['delete'](id); });
+    save(DELETED_KEY, Array.from(deletedIds));
+  }
   function applyFilterFromCard(card) {
     var fk = card.getAttribute('data-fk'), fv = card.getAttribute('data-fv');
     if (!fk) return;
-    var sel = $(fk === 'sev' ? 'filter-sev' : 'filter-verdict');
-    sel.value = sel.value === fv ? '' : fv;
+    var sel = $(fk === 'sev' ? 'filter-sev' : 'filter-status');
+    sel.value = sel.value === fv ? (fk === 'status' ? '' : '') : fv;
     render();
   }
   document.addEventListener('click', function (e) {
@@ -1148,32 +1202,47 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
       }
       return;
     }
+    var bulk = t.closest('[data-bulk]');
+    if (bulk) {
+      var ids = Array.from(selected), what = bulk.getAttribute('data-bulk');
+      if (!ids.length) { alert('Tick the rows first (or "Select all shown").'); return; }
+      if (what === 'REMOVE') {
+        if (!confirm('Remove ' + ids.length + ' finding(s) from the report?')) return;
+        removeIds(ids); closeDrawer();
+      } else setStatus(ids, what);
+      selected.clear(); render(); return;
+    }
     var act = t.closest('[data-act]');
     if (act) {
       var fid = act.getAttribute('data-fid'), a = act.getAttribute('data-act');
       if (a === 'view') openDrawer(fid);
-      if (a === 'hide') {
-        if (deletedIds.has(fid)) deletedIds['delete'](fid); else deletedIds.add(fid);
-        save(DELETED_KEY, Array.from(deletedIds)); render();
-        if (openId) openDrawer(openId);
-      }
+      if (a === 'remove') { removeIds([fid]); if (openId === fid) closeDrawer(); render(); }
       return;
     }
     var card = t.closest('.stat-card'); if (card) { applyFilterFromCard(card); return; }
     var lg = t.closest('#legend button'); if (lg) { var s = $('filter-sev'); s.value = s.value === lg.getAttribute('data-sev') ? '' : lg.getAttribute('data-sev'); render(); return; }
     var bar = t.closest('.bar-row'); if (bar) { var sb = $('search-box'); sb.value = sb.value === bar.getAttribute('data-q') ? '' : bar.getAttribute('data-q'); render(); return; }
-    if (t.closest('select, input, a, button')) return;
+    if (t.closest('select, input, a, button, .editable')) return;
     var row = t.closest('tr.frow'); if (row) openDrawer(row.getAttribute('data-fid'));
   });
   document.addEventListener('change', function (e) {
-    var sel = e.target.closest ? e.target.closest('.verdict-select') : null;
+    var t = e.target;
+    if (t.classList && t.classList.contains('rowchk')) {
+      var id = t.getAttribute('data-fid');
+      if (t.checked) selected.add(id); else selected['delete'](id);
+      render(); return;
+    }
+    if (t.id === 'sel-all') {
+      currentList().forEach(function (p) { if (t.checked) selected.add(p.id); else selected['delete'](p.id); });
+      render(); return;
+    }
+    var sel = t.closest ? t.closest('.verdict-select') : null;
     if (!sel) return;
-    userVerdicts[sel.getAttribute('data-fid')] = sel.value; save(VERDICT_KEY, userVerdicts);
+    setStatus([sel.getAttribute('data-fid')], sel.value);
     render(); if (openId) openDrawer(openId);
   });
-  ['filter-sev', 'filter-verdict', 'sort-by'].forEach(function (id) { $(id).addEventListener('change', render); });
-  $('search-box').addEventListener('input', render);
-  $('show-hidden').addEventListener('change', function (e) { showHidden = e.target.checked; render(); });
+  ['filter-sev', 'filter-status', 'filter-type', 'sort-by'].forEach(function (id) { $(id).addEventListener('change', function () { selected.clear(); render(); }); });
+  $('search-box').addEventListener('input', function () { selected.clear(); render(); });
   $('drawer-backdrop').addEventListener('click', closeDrawer);
   $('dr-close').addEventListener('click', closeDrawer);
   $('dr-prev').addEventListener('click', function () { step(-1); });
@@ -1181,34 +1250,55 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
   document.addEventListener('keydown', function (e) {
     var tag = (e.target.tagName || '').toLowerCase();
     if (e.key === 'Escape') { if ($('modal-backdrop').classList.contains('show')) $('modal-backdrop').classList.remove('show'); else closeDrawer(); }
-    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target.isContentEditable)) {
+      if (e.key === 'Enter' && e.target.isContentEditable) { e.preventDefault(); e.target.blur(); }
+      return;
+    }
     if (e.key === 'ArrowRight') step(1);
     if (e.key === 'ArrowLeft') step(-1);
   });
-  $('btn-edit-toggle').addEventListener('click', function (e) {
-    editMode = !editMode;
-    e.target.textContent = editMode ? '✏️ Edit Mode: ON' : '✏️ Edit Mode: OFF';
-    e.target.style.background = editMode ? '#059669' : ''; e.target.style.borderColor = editMode ? '#059669' : '';
-    render(); if (openId) openDrawer(openId);
-  });
   $('btn-pdf').addEventListener('click', function () { window.print(); });
   $('btn-csv').addEventListener('click', exportCsv);
-  $('btn-portal').addEventListener('click', exportPortal);
-  $('btn-json').addEventListener('click', function () {
-    download('report_edits.json', JSON.stringify({verdicts: userVerdicts, deleted: Array.from(deletedIds), manual_findings: manualFindings, exported_at: new Date().toISOString()}, null, 2), 'application/json');
-  });
+  $('btn-save').addEventListener('click', saveReport);
+  $('btn-reval').addEventListener('click', function () { HEAD.revalidation = !HEAD.revalidation; save(HEAD_KEY, HEAD); header(); });
+  function saveReport() {
+    // removed findings are dropped from the file itself; status, heading, project and added findings go inside it
+    var data = JSON.parse(JSON.stringify(REPORT));
+    data.findings = SERVER.filter(function (p) { return !isRemoved(p); });
+    var keep = {};
+    data.findings.forEach(function (p) { keep[p.id] = 1; });
+    var st = {};
+    Object.keys(userStatus).forEach(function (k) { if (keep[k] || k.indexOf('MANUAL-') === 0) st[k] = userStatus[k]; });
+    data.edits = {
+      status: st,
+      manual: manualFindings.filter(function (m) { return !deletedIds.has(m.finding_id); }),
+      title: HEAD.title, project: HEAD.project, revalidation: HEAD.revalidation
+    };
+    data.meta = data.meta || {};
+    data.meta.project = HEAD.project; data.meta.title = HEAD.title; data.meta.revalidation = HEAD.revalidation;
+    data.edited_at = new Date().toISOString();
+    var clone = document.documentElement.cloneNode(true);
+    var json = JSON.stringify(data).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+    clone.querySelector('#report-data').textContent = json;
+    clone.querySelector('#findings-body').innerHTML = '';
+    var name = fileBase() + '.html';
+    download(name, '<!DOCTYPE html>\n' + clone.outerHTML, 'text/html');
+    alert('Saved ' + name + '\nFindings in this file: ' + (data.findings.length + data.edits.manual.length) + '. Send this file to the developer.');
+  }
   $('btn-reset').addEventListener('click', function () {
-    if (!confirm('Reset verdicts, hidden findings and manual findings?')) return;
-    userVerdicts = {}; deletedIds.clear(); manualFindings = [];
-    save(VERDICT_KEY, userVerdicts); save(DELETED_KEY, []); save(MANUAL_KEY, []);
-    closeDrawer(); render();
+    if (!confirm('Undo every change made in this report (status, removed findings, added findings, heading)?')) return;
+    try { [STATUS_KEY, DELETED_KEY, MANUAL_KEY, HEAD_KEY].forEach(function (k) { localStorage.removeItem(k); }); } catch (x) {}
+    userStatus = EDITS.status || legacyStatus(EDITS.verdicts); deletedIds.clear(); manualFindings = EDITS.manual || [];
+    HEAD = {title: EDITS.title || META.title || 'Code Security Report', project: EDITS.project || META.project || '',
+            revalidation: !!(EDITS.revalidation != null ? EDITS.revalidation : META.revalidation)};
+    selected.clear(); closeDrawer(); header(); render();
   });
 
-  // ---- manual finding modal ----
+  // ---- add finding modal ----
   var modal = $('modal-backdrop');
   $('btn-add-manual').addEventListener('click', function () {
     ['m-title', 'm-file', 'm-line', 'm-rule', 'm-description', 'm-impact', 'm-remediation', 'm-evidence', 'm-cwe', 'm-owasp'].forEach(function (id) { $(id).value = ''; });
-    $('m-severity').value = 'HIGH'; $('m-verdict').value = 'TRUE_POSITIVE';
+    $('m-severity').value = 'HIGH'; $('m-verdict').value = 'OPEN';
     modal.classList.add('show');
   });
   $('btn-modal-cancel').addEventListener('click', function () { modal.classList.remove('show'); });
@@ -1225,19 +1315,30 @@ a.chip:hover{background:#eef2ff;border-color:#c7d2fe}
     save(MANUAL_KEY, manualFindings); modal.classList.remove('show'); render();
   });
 
-  // ---- header ----
-  (function header() {
+  // ---- header: heading, project name (both editable in place), Revalidation tag ----
+  function header() {
     var parts = [];
     function add(k, v) { if (v) parts.push('<span>' + k + ' <b>' + esc(v) + '</b></span>'); }
-    add('Project', META.project); add('Scan', META.scan_id); add('Scanned', META.scan_time); add('Files', META.files_scanned);
+    parts.push('<span>Project <b id="rep-project" class="editable" contenteditable="true" spellcheck="false" title="Click to change the project name">' + esc(HEAD.project || 'Project') + '</b></span>');
+    add('Scan', META.scan_id); add('Scanned', META.scan_time); add('Files', META.files_scanned);
     var D = META.delta || {};
     if (D.new != null && (D.new || D.persisting || D.potentially_fixed || D.resolved))
       parts.push('<span>Since last scan <b>' + D.new + ' new</b> &middot; <b>' + ((D.potentially_fixed || 0) + (D.resolved || 0)) + ' fixed</b> &middot; ' + (D.persisting || 0) + ' still open</span>');
     if (META.sca_link) parts.push('<span><a href="' + esc(META.sca_link) + '">Dependency (SCA) report &rarr;</a></span>');
+    if (META.note) parts.push('<span>' + esc(META.note) + '</span>');
     $('meta').innerHTML = parts.join('');
+    $('rep-title').textContent = HEAD.title || 'Code Security Report';
+    $('rep-reval').classList.toggle('on', !!HEAD.revalidation);
+    $('btn-reval').textContent = 'Revalidation: ' + (HEAD.revalidation ? 'ON' : 'OFF');
+    document.title = (HEAD.revalidation ? 'Revalidation - ' : '') + (HEAD.title || 'Code Security Report') + (HEAD.project ? ' - ' + HEAD.project : '');
+    $('rep-project').addEventListener('input', function (e) { HEAD.project = e.target.textContent.trim(); save(HEAD_KEY, HEAD); });
+    $('rep-project').addEventListener('blur', header);
     if (META.banner) { $('ai-banner').textContent = META.banner; $('ai-banner').classList.add('show'); }
-  })();
+  }
+  $('rep-title').addEventListener('input', function (e) { HEAD.title = e.target.textContent.trim(); save(HEAD_KEY, HEAD); });
+  $('rep-title').addEventListener('blur', header);
 
+  header();
   render();
 })();
 </script>
